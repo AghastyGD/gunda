@@ -461,9 +461,7 @@ impl Daemon {
                         tracks: CaptureTracks {
                             id,
                             tracks: Vec::new(),
-                            problem: Some(
-                                "The qualities of this presentation could not be read.".into(),
-                            ),
+                            problem: Some("Could not read the available qualities.".into()),
                         },
                     });
                     return;
@@ -910,10 +908,7 @@ async fn start_capture(directory: &Path) -> (Option<CaptureHandle>, Option<Strin
         Err(_) => {
             return (
                 None,
-                Some(
-                    "The browser capture channel could not be set up. Check the application data folder."
-                        .into(),
-                ),
+                Some("Browser capture could not start. Check the application data folder.".into()),
             );
         }
     };
@@ -939,10 +934,7 @@ async fn start_capture(directory: &Path) -> (Option<CaptureHandle>, Option<Strin
             tokio::spawn(server.run());
             (Some(handle), None)
         }
-        Err(_) => (
-            None,
-            Some("The browser capture channel could not be started.".into()),
-        ),
+        Err(_) => (None, Some("Browser capture could not start.".into())),
     }
 }
 
@@ -1170,7 +1162,7 @@ impl Daemon {
         }
 
         self.capture = None;
-        self.capture_problem = Some("The browser capture channel stopped.".into());
+        self.capture_problem = Some("Browser capture stopped.".into());
         self.capture_tracks = None;
         self.inspection_sequence = self.inspection_sequence.saturating_add(1);
     }

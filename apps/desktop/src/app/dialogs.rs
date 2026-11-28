@@ -68,14 +68,6 @@ impl Desktop {
                                     .size(12.0)
                                     .family(fonts::semibold()),
                             );
-                            ui.with_layout(
-                                egui::Layout::right_to_left(egui::Align::Center),
-                                |ui| {
-                                    ui.label(
-                                        RichText::new("Not started").size(12.0).color(colors.muted),
-                                    );
-                                },
-                            );
                         });
                         ui.add_space(12.0);
                         let width = ui.available_width();
@@ -198,12 +190,6 @@ impl Desktop {
             .default_width(560.0)
             .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
             .show(ctx, |ui| {
-                ui.label(
-                    RichText::new("Paste a link and choose where to save it.")
-                        .size(12.0)
-                        .color(colors.muted),
-                );
-                ui.add_space(18.0);
                 ui.label(RichText::new("Link").size(11.0).color(colors.muted));
                 ui.add_space(4.0);
                 ui.add(
@@ -252,12 +238,6 @@ impl Desktop {
                         self.browse(ctx);
                     }
                 });
-                ui.add_space(10.0);
-                ui.label(
-                    RichText::new("If the file already exists, Gunda keeps both.")
-                        .size(12.0)
-                        .color(colors.muted),
-                );
                 if let Some(error) = &self.error {
                     ui.add_space(12.0);
                     notice(ui, error, self.error_color());
@@ -438,14 +418,7 @@ impl Desktop {
                         );
                     }
                 } else if active {
-                    ui.horizontal(|ui| {
-                        ui.spinner();
-                        ui.label(
-                            RichText::new("The final size will appear when the download finishes.")
-                                .size(12.0)
-                                .color(colors.muted),
-                        );
-                    });
+                    ui.spinner();
                 }
                 ui.add_space(16.0);
                 ui.columns(2, |columns| {
@@ -495,27 +468,10 @@ impl Desktop {
             ui.add_space(12.0);
             notice(ui, error, self.error_color());
         }
-        if active && !view.pause_supported {
-            ui.add_space(10.0);
-            ui.label(
-                RichText::new(
-                    "This server does not support resuming this download. Cancelling will stop it permanently.",
-                )
-                .size(12.0)
-                .color(colors.muted),
-            );
-        }
         ui.add_space(16.0);
         ui.separator();
         ui.add_space(8.0);
         ui.horizontal(|ui| {
-            if active {
-                ui.label(
-                    RichText::new("Hide keeps the download running.")
-                        .size(11.0)
-                        .color(colors.muted),
-                );
-            }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 if ui
                     .add(egui::Button::new("Hide").min_size(egui::vec2(80.0, 36.0)))
@@ -525,10 +481,7 @@ impl Desktop {
                 }
                 if active {
                     if ui
-                        .add(
-                            egui::Button::new("Cancel download")
-                                .min_size(egui::vec2(124.0, 36.0)),
-                        )
+                        .add(egui::Button::new("Cancel download").min_size(egui::vec2(124.0, 36.0)))
                         .clicked()
                     {
                         self.backend.cancel(view.id);
@@ -536,12 +489,9 @@ impl Desktop {
                     if ui
                         .add_enabled(
                             view.pause_supported,
-                            egui::Button::new("Pause")
-                                .min_size(egui::vec2(92.0, 36.0)),
+                            egui::Button::new("Pause").min_size(egui::vec2(92.0, 36.0)),
                         )
-                        .on_disabled_hover_text(
-                            "This server does not support resuming this download.",
-                        )
+                        .on_disabled_hover_text("This server can't pause this download.")
                         .clicked()
                         && !self.backend.pause(view.id)
                     {
@@ -560,9 +510,11 @@ impl Desktop {
                         }
                         if ui
                             .add(
-                                egui::Button::new(RichText::new("Open file").color(colors.accent_ink))
-                                    .fill(colors.accent)
-                                    .min_size(egui::vec2(100.0, 36.0)),
+                                egui::Button::new(
+                                    RichText::new("Open file").color(colors.accent_ink),
+                                )
+                                .fill(colors.accent)
+                                .min_size(egui::vec2(100.0, 36.0)),
                             )
                             .clicked()
                             && system::open_file(output).is_err()
@@ -571,26 +523,34 @@ impl Desktop {
                         }
                     }
                     if view.can_restart()
-                        && ui.add_enabled(!self.busy(), egui::Button::new("Restart")
-                            .min_size(egui::vec2(92.0, 36.0)))
-                            .on_hover_text("Discard saved progress and download again from zero. Existing files are kept.")
+                        && ui
+                            .add_enabled(
+                                !self.busy(),
+                                egui::Button::new("Restart").min_size(egui::vec2(92.0, 36.0)),
+                            )
+                            .on_hover_text("Download again from the start")
                             .clicked()
                     {
                         self.send(Command::Restart(view.id));
                     }
                     if (view.completion_pending || view.can_resume() || view.can_retry())
-                        && ui.add_enabled(
-                            !self.busy(),
-                            egui::Button::new(RichText::new(if view.completion_pending {
-                                "Save status"
-                            } else if view.can_retry() {
-                                "Retry"
-                            } else {
-                                "Resume"
-                            }).color(colors.accent_ink))
+                        && ui
+                            .add_enabled(
+                                !self.busy(),
+                                egui::Button::new(
+                                    RichText::new(if view.completion_pending {
+                                        "Save status"
+                                    } else if view.can_retry() {
+                                        "Retry"
+                                    } else {
+                                        "Resume"
+                                    })
+                                    .color(colors.accent_ink),
+                                )
                                 .fill(colors.accent)
                                 .min_size(egui::vec2(92.0, 36.0)),
-                        ).clicked()
+                            )
+                            .clicked()
                     {
                         self.send(if view.completion_pending {
                             Command::SaveStatus(view.id)

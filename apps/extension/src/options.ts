@@ -139,7 +139,7 @@ async function forget(): Promise<void> {
   await chrome.runtime.sendMessage({ kind: 'forget' });
   endpointField.value = '';
   tokenField.value = '';
-  statusField.textContent = 'Forgotten. Nothing is reported until you pair again.';
+  statusField.textContent = 'Pairing removed.';
 }
 
 saveButton.addEventListener('click', () => void save());

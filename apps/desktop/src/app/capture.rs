@@ -42,11 +42,7 @@ impl Desktop {
 
         match &self.snapshot.capture {
             Some(status) => pairing(ui, status, colors),
-            None => notice(
-                ui,
-                "The capture channel is not running.",
-                self.error_color(),
-            ),
+            None => notice(ui, "Browser capture is off.", self.error_color()),
         }
 
         ui.add_space(8.0);
@@ -306,7 +302,7 @@ fn tracks_of(
 
     if tracks.tracks.is_empty() {
         ui.label(
-            RichText::new("This presentation offers nothing to choose.")
+            RichText::new("No other qualities available.")
                 .size(11.0)
                 .color(colors.muted),
         );
