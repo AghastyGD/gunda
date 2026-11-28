@@ -62,9 +62,10 @@ The current adapter persists only headers explicitly classified as public.
 It rejects requests containing explicitly sensitive headers and rejects
 browser-originated jobs before writing them.
 
-Browser-derived cookies, authorization values, and tokens remain runtime-only
-until storage, access, expiry, and deletion behavior have an accepted security
-design. Authenticated restart recovery is not currently supported.
+Browser-derived cookies, authorization values, and referers never enter the job
+record. `gundad` seals them with a key held in the operating system keyring and
+stores only the sealed bytes in `download_credentials`, which is deleted with its
+download. See [Browser session capture](browser-session-capture.md).
 
 Header classification is not general-purpose secret detection. Source URLs are
 currently persisted as supplied and may themselves contain credentials or

@@ -234,7 +234,7 @@ async fn migrations_from_0002_preserve_jobs_and_execution_metadata() {
             .fetch_all(&pool)
             .await
             .expect("migration bookkeeping must remain readable");
-    assert_eq!(applied_after, vec![1, 2, 3, 4, 5]);
+    assert_eq!(applied_after, vec![1, 2, 3, 4, 5, 6]);
     pool.close().await;
 }
 
@@ -407,7 +407,7 @@ async fn malformed_stored_strong_etag_is_invalid_data_and_is_not_disclosed() {
 }
 
 #[tokio::test]
-async fn deleting_download_cascades_to_headers_and_resume_state() {
+async fn deleting_download_cascades_to_headers_credentials_and_resume_state() {
     let directory = tempdir().expect("temporary directory must exist");
     let database_path = directory.path().join("gunda.sqlite3");
     create_current_database(&database_path).await;
@@ -425,6 +425,15 @@ async fn deleting_download_cascades_to_headers_and_resume_state() {
     .execute(&pool)
     .await
     .expect("resume fixture must be inserted");
+    sqlx::query(
+        "INSERT INTO download_credentials (download_id, nonce, sealed) VALUES ($1, $2, $3)",
+    )
+    .bind(DOWNLOAD_ID)
+    .bind(&[0_u8; 12][..])
+    .bind(&[0_u8; 32][..])
+    .execute(&pool)
+    .await
+    .expect("credential fixture must be inserted");
 
     sqlx::query("DELETE FROM downloads WHERE id = $1")
         .bind(DOWNLOAD_ID)
@@ -448,6 +457,11 @@ async fn deleting_download_cascades_to_headers_and_resume_state() {
         .fetch_one(&pool)
         .await
         .expect("stream track count must be readable");
+    let credentials: i64 = sqlx::query_scalar("SELECT COUNT(*) FROM download_credentials")
+        .fetch_one(&pool)
+        .await
+        .expect("credential count must be readable");
+    assert_eq!(credentials, 0);
     assert_eq!(headers, 0);
     assert_eq!(resume_states, 0);
     assert_eq!(stream_states, 0);

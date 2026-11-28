@@ -32,8 +32,9 @@ use crate::error::CaptureError;
 use crate::extractor;
 use crate::pairing::PairingToken;
 use crate::protocol::{
-    CaptureDownloadStatus, ClientMessage, FEATURE_BROWSER_DOWNLOAD, MediaFormat, PROTOCOL_VERSION,
-    Refusal, ServerMessage, encode_server_message, parse_client_message,
+    CaptureDownloadStatus, ClientMessage, FEATURE_BROWSER_DOWNLOAD, FEATURE_BROWSER_SESSION,
+    MediaFormat, PROTOCOL_VERSION, Refusal, ServerMessage, encode_server_message,
+    parse_client_message,
 };
 use crate::websocket::WebSocket;
 
@@ -541,7 +542,10 @@ async fn converse(
         &mut socket,
         ServerMessage::Ready {
             version: PROTOCOL_VERSION,
-            features: vec![String::from(FEATURE_BROWSER_DOWNLOAD)],
+            features: vec![
+                String::from(FEATURE_BROWSER_DOWNLOAD),
+                String::from(FEATURE_BROWSER_SESSION),
+            ],
         },
     )
     .await?;
@@ -559,6 +563,7 @@ async fn converse(
                 page_url,
                 page_title,
                 filename,
+                headers,
             }) => match Report::new(
                 &url,
                 content_type.as_deref(),
@@ -569,6 +574,7 @@ async fn converse(
                 report
                     .with_filename(filename.as_deref())
                     .with_size_bytes(size_bytes)
+                    .with_headers(&headers)
             }) {
                 Ok(report) => match submit(submissions, report).await? {
                     Recorded {
@@ -588,6 +594,7 @@ async fn converse(
                 page_title,
                 filename,
                 directory,
+                headers,
             }) => {
                 let report = Report::new(
                     &url,
@@ -599,6 +606,7 @@ async fn converse(
                     report
                         .with_filename(filename.as_deref())
                         .with_size_bytes(size_bytes)
+                        .with_headers(&headers)
                 });
 
                 match report {
@@ -1221,7 +1229,9 @@ mod tests {
 
         assert_eq!(
             within(client.receive()).await.as_deref(),
-            Some(r#"{"kind":"ready","version":3,"features":["browser_download"]}"#)
+            Some(
+                r#"{"kind":"ready","version":3,"features":["browser_download","browser_session"]}"#
+            )
         );
 
         client

@@ -114,6 +114,13 @@ when the media was captured on the feed, and prefers it over other media loaded
 on the same page. On a feed, the overlay sends the link of the post that
 contains the video, limited to the tab's origin.
 
+Reddit plays `v.redd.it` playlists that combine separate video and audio files,
+so only `HLSPlaylist` and `DASHPlaylist` resources are captured there. Reddit
+renders posts as HTML and its player keeps the video in a shadow root: the
+overlay observes open shadow roots, and on Reddit it reports the enclosing post
+(permalink, title, and the player's playlist) in the shape of Reddit's post
+JSON. Its media key is the post id from `/comments/ID/`.
+
 The page agent is registered as a `MAIN`-world content script at
 `document_start` on every HTTP page. It patches `fetch` and XHR before site
 application code starts, including XHR responses whose `responseType` is
@@ -420,10 +427,12 @@ nothing from the refusal. Nothing is recorded before the greeting passes.
 
 ### Request credentials
 
-The protocol carries no cookies and no request headers. The extension reports
-*what* the browser asked for; replaying the browser's credentials would move them
-into Gunda's process, its logs, and its job database. A download that needs a
-session cookie is out of scope until there is a deliberate place to keep one.
+A report may carry the `Cookie`, `Authorization`, `Referer`, `Origin`, and
+`User-Agent` headers the browser sent for the resource, only to a daemon that
+advertises `browser_session`. The daemon sends them back only to that origin and
+keeps sensitive values out of logs and the job record. The policy and the
+encrypted credential vault are described in
+[Browser session capture](browser-session-capture.md).
 
 ### Limits
 
@@ -518,10 +527,9 @@ choice is a default, not a restriction; the picker still lists every variant.
 - Loopback is not a boundary, because every page in the browser can reach it. The
   pairing token and the extension-origin policy are what protect the channel, and
   a connection that fails either is closed without a reply.
-- The current capture protocol reports URLs, content types, page titles, and
-  bounded source JSON. It does not send cookies or request headers. A proposed
-  runtime-only session design is in `docs/design/browser-session-capture.md`; it
-  is not implemented.
+- The capture protocol reports URLs, content types, page titles, bounded source
+  JSON, and an allowlisted set of request headers, as described in
+  `docs/design/browser-session-capture.md`.
 
 ## 5. Roadmap
 

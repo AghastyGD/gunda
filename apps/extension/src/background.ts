@@ -8,6 +8,8 @@ const MAX_SOURCE_MESSAGE_BYTES = 1792 * 1024;
 const DEDUP_WINDOW_MS = 10 * 60 * 1000;
 const DEDUP_LIMIT = 2048;
 const BROWSER_DOWNLOAD_FEATURE = 'browser_download';
+const BROWSER_SESSION_FEATURE = 'browser_session';
+const USE_BROWSER_SESSION_KEY = 'use_browser_session';
 const BROWSER_DOWNLOAD_TIMEOUT_MS = 6000;
 const HANDLED_DOWNLOAD_TTL_MS = 60 * 1000;
 
@@ -18,6 +20,11 @@ const SEGMENT_TYPES = /^video\/(mp2t|iso\.segment)$/i;
 const MEDIA_EXTENSIONS =
   /\.(m3u8|mpd|mp4|m4v|webm|mkv|mov|flv|avi|wmv|mpeg|mpg|3gp|ogv|mp3|m4a|aac|ogg|oga|opus|flac|wav)$/i;
 const SEGMENT_EXTENSIONS = /\.(ts|m4s)$/i;
+const SESSION_HEADERS = new Set(['cookie', 'authorization', 'referer', 'origin', 'user-agent']);
+const SENT_HEADERS_TTL_MS = 2 * 60 * 1000;
+const SENT_HEADERS_LIMIT = 256;
+const PINNED_HEADERS_TTL_MS = 15 * 60 * 1000;
+const PINNED_HEADERS_LIMIT = 32;
 
 let connection: WebSocket | null = null;
 let greeted = false;
@@ -358,6 +365,92 @@ function flush(): void {
     });
 }
 
+// Memory only: headers must never reach chrome.storage.
+const sentHeaders = new Map<string, { headers: CapturedHeader[]; at: number }>();
+const pinnedHeaders = new Map<string, { headers: CapturedHeader[]; at: number }>();
+let useBrowserSession = true;
+
+function applySessionSetting(value: unknown): void {
+  useBrowserSession = value !== false;
+  if (!useBrowserSession) {
+    sentHeaders.clear();
+    pinnedHeaders.clear();
+  }
+}
+
+void chrome.storage.local
+  .get(USE_BROWSER_SESSION_KEY)
+  .then((stored) => applySessionSetting(stored[USE_BROWSER_SESSION_KEY]))
+  .catch(() => {});
+chrome.storage.onChanged?.addListener((changes, area) => {
+  if (area === 'local' && USE_BROWSER_SESSION_KEY in changes) {
+    applySessionSetting(changes[USE_BROWSER_SESSION_KEY]?.newValue);
+  }
+});
+
+function rememberHeaders(
+  map: Map<string, { headers: CapturedHeader[]; at: number }>,
+  url: string,
+  headers: CapturedHeader[],
+  limit: number,
+): void {
+  map.delete(url);
+  map.set(url, { headers, at: Date.now() });
+  while (map.size > limit) {
+    const oldest = map.keys().next().value;
+    if (oldest === undefined) {
+      break;
+    }
+    map.delete(oldest);
+  }
+}
+
+function recentHeaders(
+  map: Map<string, { headers: CapturedHeader[]; at: number }>,
+  url: string,
+  ttl: number,
+): CapturedHeader[] {
+  const entry = map.get(url);
+  if (!entry) {
+    return [];
+  }
+  if (Date.now() - entry.at > ttl) {
+    map.delete(url);
+    return [];
+  }
+  return entry.headers;
+}
+
+// Older daemons don't know to keep these out of logs and storage.
+function headersFor(url: string): CapturedHeader[] {
+  if (!useBrowserSession || !serverFeatures.has(BROWSER_SESSION_FEATURE)) {
+    return [];
+  }
+  const pinned = recentHeaders(pinnedHeaders, url, PINNED_HEADERS_TTL_MS);
+  return pinned.length > 0 ? pinned : recentHeaders(sentHeaders, url, SENT_HEADERS_TTL_MS);
+}
+
+function pinHeaders(url: string, ...earlier: string[]): void {
+  for (const sent of [url, ...earlier]) {
+    const headers = recentHeaders(sentHeaders, sent, SENT_HEADERS_TTL_MS);
+    if (headers.length > 0) {
+      rememberHeaders(pinnedHeaders, url, headers, PINNED_HEADERS_LIMIT);
+      return;
+    }
+  }
+}
+
+function sessionHeaders(headers: chrome.webRequest.HttpHeader[] | undefined): CapturedHeader[] {
+  const kept: CapturedHeader[] = [];
+  for (const header of headers ?? []) {
+    const name = header.name.toLowerCase();
+    if (SESSION_HEADERS.has(name) && typeof header.value === 'string' && header.value) {
+      kept.push({ name, value: header.value });
+    }
+  }
+  return kept;
+}
+
 function reportCandidate(candidate: CandidateReport): void {
   if (!candidate.url) {
     return;
@@ -379,13 +472,19 @@ function reportCandidate(candidate: CandidateReport): void {
     }
   }
 
-  const message = JSON.stringify({ kind: 'candidate', ...candidate });
   if (greeted && connection?.readyState === WebSocket.OPEN) {
-    connection.send(message);
+    const headers = headersFor(candidate.url);
+    connection.send(
+      JSON.stringify({
+        kind: 'candidate',
+        ...candidate,
+        ...(headers.length > 0 ? { headers } : {}),
+      }),
+    );
     return;
   }
 
-  enqueue(message);
+  enqueue(JSON.stringify({ kind: 'candidate', ...candidate }));
 }
 
 function reportSource(source: {
@@ -843,6 +942,8 @@ async function requestBrowserDownload(
       resolve({ kind: 'unavailable', reason: 'timeout' });
     }, BROWSER_DOWNLOAD_TIMEOUT_MS);
     downloadRequests.push({ resolve, timer });
+    const headers = headersFor(prompt.url);
+    pinnedHeaders.delete(prompt.url);
     connection?.send(
       JSON.stringify({
         kind: 'download_browser',
@@ -853,6 +954,7 @@ async function requestBrowserDownload(
         page_title: prompt.page_title,
         filename,
         directory,
+        ...(headers.length > 0 ? { headers } : {}),
       }),
     );
   });
@@ -1112,6 +1214,7 @@ async function browserDownloadPrompt(
   item: chrome.downloads.DownloadItem,
 ): Promise<BrowserDownloadPrompt> {
   const downloadUrl = /^https?:/i.test(item.finalUrl) ? item.finalUrl : item.url;
+  pinHeaders(downloadUrl, item.url);
   const page = await pageForReferrer(item.referrer, downloadUrl);
   const pageUrl =
     page?.url ??
@@ -1429,6 +1532,23 @@ chrome.webRequest.onResponseStarted.addListener(
     types: ['media', 'xmlhttprequest', 'other', 'object', 'sub_frame'],
   },
   ['responseHeaders'],
+);
+
+chrome.webRequest.onSendHeaders.addListener(
+  (details) => {
+    if (!useBrowserSession || details.tabId < 0 || !/^https?:/i.test(details.url)) {
+      return;
+    }
+    const headers = sessionHeaders(details.requestHeaders);
+    if (headers.length > 0) {
+      rememberHeaders(sentHeaders, details.url, headers, SENT_HEADERS_LIMIT);
+    }
+  },
+  {
+    urls: ['<all_urls>'],
+    types: ['main_frame', 'sub_frame', 'media', 'xmlhttprequest', 'other', 'object'],
+  },
+  ['requestHeaders', 'extraHeaders'],
 );
 
 chrome.webRequest.onHeadersReceived.addListener(

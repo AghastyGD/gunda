@@ -1,5 +1,7 @@
 //! The Gunda background download daemon.
 
+mod credentials;
+
 use std::collections::{BTreeMap, HashMap};
 use std::error::Error;
 use std::fmt;
@@ -15,13 +17,13 @@ use gunda_capture::{
     load_or_create_token, save_endpoint, token_path,
 };
 use gunda_core::application::{
-    DownloadCancellation, DownloadExecutor, DownloadManager, DownloadManagerError, ExecutionOutput,
-    ExecutionReport,
+    DownloadCancellation, DownloadExecutor, DownloadManager, DownloadManagerError, ExecutionInput,
+    ExecutionOutput, ExecutionReport,
 };
 use gunda_core::download::{
     DownloadDestination, DownloadFailure, DownloadId, DownloadJob, DownloadOrigin, DownloadState,
     ExecutionSelection, FailureKind, FileConflictPolicy, NewDownload, RequestContext,
-    ResourceDescriptor, ResourceKind,
+    RequestHeader, ResourceDescriptor, ResourceKind,
 };
 use gunda_http::{HttpClient, HttpExecutor, title_filename, url_filename};
 use gunda_ipc::{
@@ -35,6 +37,8 @@ use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
 use tokio::time::timeout;
 use url::Url;
+
+use crate::credentials::{CredentialVault, keyring_key, no_keyring};
 
 const MAX_AUTOMATIC_ATTEMPTS: u8 = 3;
 const MAX_CONCURRENT_DOWNLOADS: usize = 3;
@@ -78,6 +82,32 @@ impl From<gunda_ipc::IpcError> for DaemonError {
 struct Engines {
     http: HttpExecutor,
     stream: StreamExecutor,
+}
+
+/// Adds the download's vault credentials to each attempt.
+struct WithCredentials<'a, E> {
+    engine: &'a E,
+    headers: Vec<RequestHeader>,
+}
+
+impl<E: DownloadExecutor> DownloadExecutor for WithCredentials<'_, E> {
+    type Prepared = E::Prepared;
+
+    fn prepare(
+        &self,
+        mut input: ExecutionInput,
+    ) -> impl Future<Output = Result<Self::Prepared, DownloadFailure>> + Send {
+        if !self.headers.is_empty() {
+            let mut headers = input.request.headers().to_vec();
+            headers.extend(self.headers.iter().cloned());
+            let mut request = RequestContext::new(input.request.url().clone(), headers);
+            if let Some(selection) = input.request.selection() {
+                request = request.with_selection(selection.clone());
+            }
+            input.request = request;
+        }
+        self.engine.prepare(input)
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -159,6 +189,7 @@ struct CreateInput {
 struct Daemon {
     manager: Arc<DownloadManager<SqliteDownloadRepository>>,
     engines: Arc<Engines>,
+    credentials: Arc<CredentialVault>,
     active_jobs: BTreeMap<DownloadId, DownloadCancellation>,
     pending_engines: BTreeMap<DownloadId, JobEngine>,
     pending_outputs: BTreeMap<DownloadId, ExecutionOutput>,
@@ -378,8 +409,9 @@ impl Daemon {
         self.manager
             .cancel(id)
             .await
-            .map(|_| ())
-            .map_err(|_| "This download cannot be cancelled.".into())
+            .map_err(|_| "This download cannot be cancelled.".to_string())?;
+        self.credentials.forget(id).await;
+        Ok(())
     }
 
     async fn save_status(&mut self, id: DownloadId) -> Result<(), String> {
@@ -415,7 +447,7 @@ impl Daemon {
         let updates = self.worker_tx.clone();
 
         tokio::spawn(async move {
-            let request = RequestContext::new(captured.url, Vec::new());
+            let request = RequestContext::new(captured.url, captured.headers);
             let tracks = match engines.stream.inspect(&request).await {
                 Ok(presentation) => presentation
                     .tracks()
@@ -482,7 +514,16 @@ impl Daemon {
                 extension.as_deref(),
             )
         });
-        let mut request = RequestContext::new(url, Vec::new());
+        // Sensitive headers go to the vault, never into the job record.
+        let (credentials, public) = if url.origin() == captured.url.origin() {
+            captured
+                .headers
+                .into_iter()
+                .partition(RequestHeader::is_sensitive)
+        } else {
+            (Vec::new(), Vec::new())
+        };
+        let mut request = RequestContext::new(url, public);
         if let Some(selection) = selection {
             request = request.with_selection(selection);
         }
@@ -498,6 +539,7 @@ impl Daemon {
             .map_err(|_| "Could not save the new download.")?
             .download_id();
 
+        self.credentials.keep(id, credentials).await;
         self.pending_engines.insert(id, captured.engine);
         self.last_download_directory = Some(remembered_directory);
         self.capture_tracks = None;
@@ -555,6 +597,7 @@ impl Daemon {
             page_title: candidate.page_title().map(str::to_owned),
             filename: candidate.filename().map(str::to_owned),
             variants: candidate.variants().to_vec(),
+            headers: candidate.request_headers().to_vec(),
         })
     }
 
@@ -589,14 +632,24 @@ impl Daemon {
 
             let manager = Arc::clone(&self.manager);
             let engines = Arc::clone(&self.engines);
+            let credentials = Arc::clone(&self.credentials);
             let updates = self.worker_tx.clone();
             tokio::spawn(async move {
+                let headers = credentials.headers(id).await;
                 let result = match engine {
                     JobEngine::Http => {
-                        execute_job(&manager, &engines.http, id, cancellation, &updates).await
+                        let engine = WithCredentials {
+                            engine: &engines.http,
+                            headers,
+                        };
+                        execute_job(&manager, &engine, id, cancellation, &updates).await
                     }
                     JobEngine::Stream => {
-                        execute_job(&manager, &engines.stream, id, cancellation, &updates).await
+                        let engine = WithCredentials {
+                            engine: &engines.stream,
+                            headers,
+                        };
+                        execute_job(&manager, &engine, id, cancellation, &updates).await
                     }
                 };
                 let _ = updates.send(WorkerEvent::Finished { id, result });
@@ -628,6 +681,13 @@ impl Daemon {
             }
             WorkerEvent::Finished { id, result } => {
                 self.active_jobs.remove(&id);
+                if self
+                    .manager
+                    .job(id)
+                    .is_none_or(|job| job.state().is_terminal())
+                {
+                    self.credentials.forget(id).await;
+                }
                 match result {
                     Err(DownloadManagerError::CompletionNotPersisted {
                         destination,
@@ -731,8 +791,20 @@ impl Daemon {
     }
 }
 
+/// Where captured credentials are kept between runs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CredentialKeyring {
+    System,
+    /// Memory only, for tests.
+    Disabled,
+}
+
 /// Runs the daemon until the process receives an interrupt.
 pub async fn run(directory: PathBuf) -> Result<(), DaemonError> {
+    run_with(directory, CredentialKeyring::System).await
+}
+
+pub async fn run_with(directory: PathBuf, keyring: CredentialKeyring) -> Result<(), DaemonError> {
     std::fs::create_dir_all(&directory)?;
     let _lease = RuntimeLease::acquire(directory.join("gunda.runtime.lock"))
         .map_err(|_| DaemonError::Config("Another Gunda process is using this data directory."))?;
@@ -741,11 +813,25 @@ pub async fn run(directory: PathBuf) -> Result<(), DaemonError> {
         .map_err(|_| DaemonError::Config("Could not open saved downloads."))?;
     let http_store = repository.http_resume_store();
     let stream_store = repository.stream_resume_store();
+    let credentials = Arc::new(CredentialVault::new(
+        repository.credential_store(),
+        match keyring {
+            CredentialKeyring::System => keyring_key,
+            CredentialKeyring::Disabled => no_keyring,
+        },
+    ));
     let manager = Arc::new(
         DownloadManager::start(repository)
             .await
             .map_err(|_| DaemonError::Config("Could not load saved downloads."))?,
     );
+    credentials
+        .retain(|id| {
+            manager
+                .job(id)
+                .is_some_and(|job| !job.state().is_terminal())
+        })
+        .await;
     let engines = Arc::new(Engines {
         http: HttpExecutor::with_resume_store(
             HttpClient::new().map_err(|_| DaemonError::Runtime)?,
@@ -777,6 +863,7 @@ pub async fn run(directory: PathBuf) -> Result<(), DaemonError> {
     let mut daemon = Daemon {
         manager,
         engines,
+        credentials,
         active_jobs: BTreeMap::new(),
         pending_engines: BTreeMap::new(),
         pending_outputs: BTreeMap::new(),
@@ -995,7 +1082,10 @@ impl Daemon {
                 })
                 .collect()
         } else if matches!(candidate.kind(), ResourceKind::Hls | ResourceKind::Dash) {
-            let request = RequestContext::new(candidate.url().clone(), Vec::new());
+            let request = RequestContext::new(
+                candidate.url().clone(),
+                candidate.request_headers().to_vec(),
+            );
             let presentation = self
                 .engines
                 .stream
@@ -1280,6 +1370,7 @@ struct Captured {
     page_title: Option<String>,
     filename: Option<String>,
     variants: Vec<MediaVariant>,
+    headers: Vec<RequestHeader>,
 }
 
 fn filename_extension(filename: &str) -> Option<String> {

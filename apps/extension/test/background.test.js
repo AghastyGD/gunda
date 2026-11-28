@@ -23,6 +23,8 @@ function install({
   let downloadListener = null;
   let runtimeMessageListener = null;
   let headersListener = null;
+  let sendHeadersListener = null;
+  let responseListener = null;
   let cancelFails = false;
   let removalFails = false;
 
@@ -163,7 +165,16 @@ function install({
       },
     },
     webRequest: {
-      onResponseStarted: { addListener() {} },
+      onSendHeaders: {
+        addListener(listener) {
+          sendHeadersListener = listener;
+        },
+      },
+      onResponseStarted: {
+        addListener(listener) {
+          responseListener = listener;
+        },
+      },
       onHeadersReceived: {
         addListener(listener) {
           headersListener = listener;
@@ -223,6 +234,14 @@ function install({
       assert.ok(downloadListener, 'the browser download listener is registered');
       downloadListener(item);
     },
+    triggerRequest(details) {
+      assert.ok(sendHeadersListener, 'the request header listener is registered');
+      sendHeadersListener(details);
+    },
+    triggerResponse(details) {
+      assert.ok(responseListener, 'the response listener is registered');
+      responseListener(details);
+    },
     triggerHeaders(details) {
       assert.ok(headersListener, 'the response header listener is registered');
       headersListener(details);
@@ -248,11 +267,12 @@ async function settle() {
   }
 }
 
-async function connected({ features = ['browser_download'], tabs } = {}) {
+async function connected({ features = ['browser_download'], tabs, settings = {} } = {}) {
   const harness = install({
     localValues: {
       endpoint: 'ws://127.0.0.1:1/capture',
       token: 'a'.repeat(64),
+      ...settings,
     },
     tabs,
   });
@@ -536,6 +556,109 @@ test('a browser download opens a prompt and starts only after Start', async () =
   assert.equal(session.stats.browser_download_intercepted, 1);
   assert.equal(session.last_download.outcome, 'intercepted');
   assert.equal(local.browser_directory, '/home/user/Downloads');
+});
+
+const SESSION_REQUEST = {
+  tabId: 3,
+  url: 'https://media.example.com/private/video.m3u8',
+  requestHeaders: [
+    { name: 'Cookie', value: 'session=abc' },
+    { name: 'Referer', value: 'https://example.com/watch' },
+    { name: 'Accept-Language', value: 'en' },
+  ],
+};
+
+function playlistResponse() {
+  return {
+    tabId: 3,
+    url: SESSION_REQUEST.url,
+    type: 'xmlhttprequest',
+    statusCode: 200,
+    responseHeaders: [{ name: 'content-type', value: 'application/vnd.apple.mpegurl' }],
+  };
+}
+
+const SESSION_FEATURES = ['browser_download', 'browser_session'];
+
+test('a captured resource carries the session headers the browser sent', async () => {
+  const { socket, triggerRequest, triggerResponse } = await connected({
+    features: SESSION_FEATURES,
+  });
+
+  triggerRequest(SESSION_REQUEST);
+  triggerResponse(playlistResponse());
+  await settle();
+
+  const candidate = socket.sent
+    .map((entry) => JSON.parse(entry))
+    .find((entry) => entry.kind === 'candidate');
+  assert.ok(candidate);
+  assert.deepEqual(candidate.headers, [
+    { name: 'cookie', value: 'session=abc' },
+    { name: 'referer', value: 'https://example.com/watch' },
+  ]);
+});
+
+test('session headers are never queued into browser storage', async () => {
+  const harness = install();
+  harness.triggerRequest(SESSION_REQUEST);
+  harness.triggerResponse(playlistResponse());
+  await settle();
+
+  const queued = JSON.stringify(harness.session.pending ?? []);
+  assert.match(queued, /video\.m3u8/);
+  assert.doesNotMatch(queued, /session=abc/);
+});
+
+test('a daemon without the session capability receives no headers', async () => {
+  const { socket, triggerRequest, triggerResponse } = await connected();
+
+  triggerRequest(SESSION_REQUEST);
+  triggerResponse(playlistResponse());
+  await settle();
+
+  const candidate = socket.sent
+    .map((entry) => JSON.parse(entry))
+    .find((entry) => entry.kind === 'candidate');
+  assert.ok(candidate);
+  assert.equal(candidate.headers, undefined);
+});
+
+test('turning the browser session off sends no headers', async () => {
+  const { socket, triggerRequest, triggerResponse } = await connected({
+    features: SESSION_FEATURES,
+    settings: { use_browser_session: false },
+  });
+
+  triggerRequest(SESSION_REQUEST);
+  triggerResponse(playlistResponse());
+  await settle();
+
+  const candidate = socket.sent
+    .map((entry) => JSON.parse(entry))
+    .find((entry) => entry.kind === 'candidate');
+  assert.ok(candidate);
+  assert.equal(candidate.headers, undefined);
+});
+
+test('a browser download sends the session it was started with', async () => {
+  const { socket, createdWindows, triggerDownload, triggerRequest, send } = await connected({
+    features: SESSION_FEATURES,
+  });
+
+  triggerRequest({
+    tabId: 3,
+    url: 'https://example.com/files/report.pdf',
+    requestHeaders: [{ name: 'Cookie', value: 'session=abc' }],
+  });
+  triggerDownload(downloadItem());
+  await settle();
+  void send(startMessage(createdWindows[0]));
+  await settle();
+
+  assert.deepEqual(browserDownloadRequest(socket).headers, [
+    { name: 'cookie', value: 'session=abc' },
+  ]);
 });
 
 test('a browser download is restored when the daemon refuses it', async () => {

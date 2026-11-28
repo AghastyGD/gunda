@@ -15,11 +15,13 @@ const statsField = element<HTMLElement>('stats');
 const lastDownloadField = element<HTMLElement>('last-download');
 const saveButton = element<HTMLButtonElement>('save');
 const clearButton = element<HTMLButtonElement>('clear');
+const sessionField = element<HTMLInputElement>('use-session');
 
 async function load(): Promise<void> {
-  const stored = await chrome.storage.local.get(['endpoint', 'token']);
+  const stored = await chrome.storage.local.get(['endpoint', 'token', 'use_browser_session']);
   endpointField.value = String(stored.endpoint ?? '');
   tokenField.value = String(stored.token ?? '');
+  sessionField.checked = stored.use_browser_session !== false;
 }
 
 function channelLabel(state: string): string {
@@ -142,6 +144,9 @@ async function forget(): Promise<void> {
 
 saveButton.addEventListener('click', () => void save());
 clearButton.addEventListener('click', () => void forget());
+sessionField.addEventListener('change', () => {
+  void chrome.storage.local.set({ use_browser_session: sessionField.checked });
+});
 
 void load().then(refresh);
 setInterval(() => void refresh(), 2000);
