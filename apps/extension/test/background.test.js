@@ -349,6 +349,46 @@ test('a pending download survives a worker restart and is sent after pairing', a
   assert.equal(session.pending.length, 0);
 });
 
+test('reports made before the connection opens share one socket', async () => {
+  const { sockets, send } = install({
+    localValues: {
+      endpoint: 'ws://127.0.0.1:1/capture',
+      token: 'a'.repeat(64),
+    },
+  });
+  await settle();
+  const tab = { tab: { url: 'https://example.com/reports', title: 'Example' } };
+
+  void send({ kind: 'candidate', url: 'https://example.com/files/a.mp4' }, tab);
+  void send({ kind: 'candidate', url: 'https://example.com/files/b.mp4' }, tab);
+  await settle();
+
+  assert.equal(sockets.length, 1);
+});
+
+test('a replaced socket closing late keeps the current connection', async () => {
+  const harness = await connected();
+  harness.reconnect();
+  await settle();
+  const current = harness.sockets[1];
+  current.open();
+  await settle();
+  current.message({ kind: 'ready', version: 3, features: ['browser_download'] });
+  await settle();
+
+  harness.sockets[0].emit('close', {});
+  const tab = { tab: { url: 'https://example.com/watch', title: 'Example' } };
+  const response = harness.send({ kind: 'list-formats' }, tab);
+  await settle();
+  current.message({ kind: 'formats_unavailable', reason: 'no_capture' });
+
+  assert.deepEqual(JSON.parse(JSON.stringify(await response)), {
+    kind: 'unavailable',
+    reason: 'no_capture',
+  });
+  assert.equal(harness.sockets.length, 2);
+});
+
 test('a source report names the page that supplied it', async () => {
   const { socket, send } = await connected();
 
