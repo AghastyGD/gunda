@@ -6,6 +6,7 @@ members = [
     "crates/gunda-stream",
     "crates/gunda-capture",
     "crates/gunda-ipc",
+    "crates/sabr",
     "apps/gundad",
     "apps/desktop",
 ]
