@@ -17,11 +17,13 @@
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{Mutex, Semaphore, mpsc, oneshot, watch};
-use tokio::time::timeout;
+use tokio::sync::{Mutex, mpsc, oneshot, watch};
+use tokio::task::JoinHandle;
+use tokio::time::{Instant, timeout};
 use tracing::debug;
 use url::Url;
 
@@ -43,7 +45,9 @@ pub const DEFAULT_PATH: &str = "/capture";
 /// How long a client has to complete the handshake, or to greet.
 const GREETING_DEADLINE: Duration = Duration::from_secs(10);
 
-/// How many connections may be open at once.
+/// How many connections may be open at once. When full, the connection idle
+/// longest is closed to admit a new one, so sockets a browser leaks cannot lock
+/// the extension out.
 const MAX_CONNECTIONS: usize = 8;
 
 /// How many reports may be waiting to be recorded.
@@ -70,6 +74,39 @@ enum CaptureCommand {
 
 /// A report on its way to the catalog, with the sender that acknowledges it.
 type Submission = (Report, oneshot::Sender<Recorded>);
+
+struct Connection {
+    task: JoinHandle<()>,
+    activity: Activity,
+}
+
+#[derive(Clone)]
+struct Activity {
+    started: Instant,
+    last_ms: Arc<AtomicU64>,
+}
+
+impl Activity {
+    #[must_use]
+    fn new(started: Instant) -> Self {
+        let activity = Self {
+            started,
+            last_ms: Arc::new(AtomicU64::new(0)),
+        };
+        activity.touch();
+        activity
+    }
+
+    fn touch(&self) {
+        let elapsed = u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX);
+        self.last_ms.store(elapsed, Ordering::Relaxed);
+    }
+
+    #[must_use]
+    fn last_ms(&self) -> u64 {
+        self.last_ms.load(Ordering::Relaxed)
+    }
+}
 
 /// Formats returned by the daemon for one page capture.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -233,32 +270,46 @@ impl CaptureServer {
 
     /// Serves connections until every [`CaptureHandle`] is dropped.
     pub async fn run(mut self) {
-        let permits = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+        let started = Instant::now();
+        let mut connections: Vec<Connection> = Vec::new();
         let (submissions, mut reports) = mpsc::channel::<Submission>(SUBMISSION_CAPACITY);
 
         loop {
             tokio::select! {
                 accepted = self.listener.accept() => match accepted {
                     Ok((stream, peer)) => {
-                        let Ok(permit) = Arc::clone(&permits).try_acquire_owned() else {
-                            debug!(%peer, open = MAX_CONNECTIONS, "refused a capture connection");
-
-                            continue;
-                        };
+                        connections.retain(|connection| !connection.task.is_finished());
+                        if connections.len() >= MAX_CONNECTIONS
+                            && let Some(idle) = connections
+                                .iter()
+                                .enumerate()
+                                .min_by_key(|(_, connection)| connection.activity.last_ms())
+                                .map(|(index, _)| index)
+                        {
+                            debug!(%peer, open = MAX_CONNECTIONS, "closed the idlest capture connection");
+                            connections.swap_remove(idle).task.abort();
+                        }
 
                         let token = Arc::clone(&self.token);
                         let submissions = submissions.clone();
                         let download_commands = self.request_captures.clone();
+                        let activity = Activity::new(started);
+                        let touched = activity.clone();
 
-                        tokio::spawn(async move {
-                            if let Err(error) =
-                                converse(stream, &token, &submissions, &download_commands).await
+                        let task = tokio::spawn(async move {
+                            if let Err(error) = converse(
+                                stream,
+                                &token,
+                                &submissions,
+                                &download_commands,
+                                &touched,
+                            )
+                            .await
                             {
                                 debug!(%error, "a capture connection ended");
                             }
-
-                            drop(permit);
                         });
+                        connections.push(Connection { task, activity });
                     }
                     Err(error) => debug!(%error, "the capture listener could not accept a connection"),
                 },
@@ -467,6 +518,7 @@ async fn converse(
     token: &PairingToken,
     submissions: &mpsc::Sender<Submission>,
     download_commands: &mpsc::Sender<CaptureRequest>,
+    activity: &Activity,
 ) -> Result<(), CaptureError> {
     let mut socket = WebSocket::new(stream);
 
@@ -550,6 +602,7 @@ async fn converse(
         let Some(text) = socket.receive().await? else {
             return Ok(());
         };
+        activity.touch();
 
         let response = match parse_client_message(&text) {
             Ok(ClientMessage::Candidate {
@@ -1543,6 +1596,27 @@ mod tests {
                 r#"{"kind":"page_formats","capture_id":0,"formats":[{"label":"Original","details":"video/mp4","format":"best"}],"directory":"/tmp","filename":"movie.mp4"}"#
             )
         );
+    }
+
+    #[tokio::test]
+    async fn a_full_listener_closes_its_idlest_connection_for_a_new_one() {
+        let (server, handle) = listener().await;
+        tokio::spawn(server.run());
+
+        let mut idle = connected(&handle).await;
+        tokio::time::sleep(Duration::from_millis(20)).await;
+        let mut others = Vec::new();
+        for _ in 1..super::MAX_CONNECTIONS {
+            others.push(connected(&handle).await);
+        }
+
+        let mut newest = connected(&handle).await;
+
+        assert_eq!(within(idle.receive()).await, None);
+        for client in others.iter_mut().chain([&mut newest]) {
+            within(client.send(&report("movie"))).await;
+            assert!(within(client.receive()).await.is_some());
+        }
     }
 
     #[tokio::test]
