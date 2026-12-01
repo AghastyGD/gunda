@@ -27,6 +27,10 @@ const PINNED_HEADERS_TTL_MS = 15 * 60 * 1000;
 const PINNED_HEADERS_LIMIT = 32;
 
 let connection: WebSocket | null = null;
+// Pairing is read asynchronously, so a second connect() during the read would
+// open a socket nothing tracks.
+let connecting: number | null = null;
+let connectionEpoch = 0;
 let greeted = false;
 let reconnectTimer: ReturnType<typeof setTimeout> | null = null;
 let attempt = 0;
@@ -190,13 +194,29 @@ function enqueue(message: string): void {
 
 function connect(): void {
   if (
-    connection &&
-    (connection.readyState === WebSocket.CONNECTING || connection.readyState === WebSocket.OPEN)
+    connecting === connectionEpoch ||
+    (connection &&
+      (connection.readyState === WebSocket.CONNECTING ||
+        connection.readyState === WebSocket.OPEN))
   ) {
     return;
   }
 
-  void settings().then(({ endpoint, token }) => {
+  const epoch = connectionEpoch;
+  connecting = epoch;
+  const pairing = settings().catch(() => null);
+  void pairing.then((found) => {
+    if (connecting === epoch) {
+      connecting = null;
+    }
+    if (epoch !== connectionEpoch) {
+      return;
+    }
+    if (!found) {
+      scheduleReconnect();
+      return;
+    }
+    const { endpoint, token } = found;
     if (!endpoint || !token) {
       void setStatus({ state: 'unpaired' });
       return;
@@ -216,6 +236,10 @@ function connect(): void {
     greeted = false;
 
     socket.addEventListener('open', () => {
+      if (connection !== socket) {
+        socket.close();
+        return;
+      }
       attempt = 0;
       socket.send(
         JSON.stringify({ kind: 'hello', version: PROTOCOL_VERSION, token, agent: AGENT }),
@@ -223,6 +247,9 @@ function connect(): void {
     });
 
     socket.addEventListener('message', (event) => {
+      if (connection !== socket) {
+        return;
+      }
       try {
         handle(JSON.parse(String(event.data)) as unknown);
       } catch {
@@ -231,30 +258,35 @@ function connect(): void {
     });
 
     socket.addEventListener('close', () => {
-      if (connection === socket) {
-        connection = null;
+      if (connection !== socket) {
+        return;
       }
+      connection = null;
       automaticPairing = null;
       greeted = false;
       serverFeatures = new Set<string>();
-      for (const request of downloadRequests.splice(0)) {
-        clearTimeout(request.timer);
-        request.resolve({ kind: 'unavailable', reason: 'connection_closed' });
-      }
-      for (const request of formatRequests.splice(0)) {
-        clearTimeout(request.timer);
-        request.resolve({ kind: 'unavailable', reason: 'connection_closed' });
-      }
-      for (const request of statusRequests.splice(0)) {
-        clearTimeout(request.timer);
-        request.resolve({ kind: 'unavailable', reason: 'connection_closed' });
-      }
+      failRequests();
       void setStatus({ state: 'closed' });
       scheduleReconnect();
     });
 
     socket.addEventListener('error', () => {});
   });
+}
+
+function failRequests(): void {
+  for (const request of downloadRequests.splice(0)) {
+    clearTimeout(request.timer);
+    request.resolve({ kind: 'unavailable', reason: 'connection_closed' });
+  }
+  for (const request of formatRequests.splice(0)) {
+    clearTimeout(request.timer);
+    request.resolve({ kind: 'unavailable', reason: 'connection_closed' });
+  }
+  for (const request of statusRequests.splice(0)) {
+    clearTimeout(request.timer);
+    request.resolve({ kind: 'unavailable', reason: 'connection_closed' });
+  }
 }
 
 function scheduleReconnect(): void {
@@ -278,9 +310,12 @@ function disconnect(): void {
 
   const socket = connection;
   connection = null;
+  connecting = null;
+  connectionEpoch += 1;
   automaticPairing = null;
   greeted = false;
   serverFeatures = new Set<string>();
+  failRequests();
 
   if (socket) {
     socket.close();
