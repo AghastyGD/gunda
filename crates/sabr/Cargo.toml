@@ -1,0 +1,19 @@
+[package]
+name = "sabr"
+version = "0.1.0"
+authors.workspace = true
+edition.workspace = true
+license = "MIT"
+repository.workspace = true
+description = "Sans-IO client for YouTube's SABR streaming protocol and its UMP framing"
+keywords = ["sabr", "ump", "streaming", "googlevideo"]
+categories = ["encoding", "multimedia::video", "network-programming"]
+readme = "README.md"
+
+[dependencies]
+prost = { version = "0.14", default-features = false, features = ["std", "derive"] }
+
+[dev-dependencies]
+reqwest.workspace = true
+tokio = { workspace = true, features = ["fs"] }
+url.workspace = true
