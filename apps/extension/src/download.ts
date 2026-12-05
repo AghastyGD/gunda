@@ -278,7 +278,7 @@ async function requestDownloadStatusView(): Promise<DownloadStatusResponse | nul
       id: downloadId,
     })) as DownloadStatusResponse | null;
   } catch {
-    stateField.textContent = 'Reload the page after reloading the extension.';
+    stateField.textContent = 'Gunda Capture was updated. Reload this page.';
     return null;
   }
 }

@@ -101,6 +101,18 @@
         outline: 2px solid color-mix(in srgb, var(--accent) 22%, transparent);
       }
 
+      .toggle {
+        align-items: center;
+        display: flex;
+        font-size: 12px;
+        gap: 8px;
+      }
+
+      .toggle input {
+        accent-color: var(--accent);
+        width: auto;
+      }
+
       .hint {
         color: var(--muted);
         font-size: 11px;
@@ -207,13 +219,22 @@
     <div class="field">
       <label for="token">Pairing token</label>
       <input id="token" type="password" spellcheck="false" placeholder="64 hexadecimal characters" />
-      <p class="hint">Stored by the extension and sent only to the endpoint above.</p>
     </div>
 
     <div class="actions">
       <button id="save" type="button">Save and connect</button>
       <button id="clear" type="button">Forget pairing</button>
     </div>
+
+    <h2>Signed-in downloads</h2>
+    <label class="toggle">
+      <input id="use-session" type="checkbox" checked />
+      <span>Use the browser session for protected downloads</span>
+    </label>
+    <p class="hint">
+      Gunda sends your cookies for a file only back to the site that served it, so it can download
+      what you can open in the browser. They are kept encrypted until the download finishes.
+    </p>
 
     <details class="diagnostics">
       <summary>Diagnostics</summary>

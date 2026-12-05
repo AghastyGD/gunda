@@ -355,8 +355,7 @@ async fn initialize(directory: PathBuf) -> Result<Initialized, &'static str> {
         .await
         .map_err(|_| "Could not load saved downloads.")?;
     let client = HttpClient::new().map_err(|_| "Could not start the download service.")?;
-    let stream_client =
-        HttpClient::new().map_err(|_| "Could not start the segmented download service.")?;
+    let stream_client = HttpClient::new().map_err(|_| "Could not start the download service.")?;
     let (capture, capture_problem) = start_capture(&directory).await;
 
     Ok(Initialized {
@@ -382,10 +381,7 @@ async fn start_capture(directory: &Path) -> (Option<CaptureHandle>, Option<Strin
         Err(_) => {
             return (
                 None,
-                Some(
-                    "The browser capture channel could not be set up. Check the application data folder."
-                        .into(),
-                ),
+                Some("Browser capture could not start. Check the application data folder.".into()),
             );
         }
     };
@@ -410,10 +406,7 @@ async fn start_capture(directory: &Path) -> (Option<CaptureHandle>, Option<Strin
 
             (Some(handle), None)
         }
-        Err(_) => (
-            None,
-            Some("The browser capture channel could not be started.".into()),
-        ),
+        Err(_) => (None, Some("Browser capture could not start.".into())),
     }
 }
 
@@ -987,12 +980,10 @@ fn capture_engine(candidate: &Candidate) -> Result<JobEngine, &'static str> {
             if looks_segmented(candidate.url()) {
                 Ok(JobEngine::Stream)
             } else {
-                Err(
-                    "This capture is a segmented stream whose URL does not name its format, and the segmented engine cannot be pointed at it yet.",
-                )
+                Err("Gunda can't download this video yet.")
             }
         }
-        ResourceKind::Unknown => Err("This capture is not something Gunda can download."),
+        ResourceKind::Unknown => Err("Gunda can't download this."),
     }
 }
 
@@ -1072,7 +1063,7 @@ async fn inspect_capture(
                         .collect(),
                     problem: None,
                 },
-                Err(_) => unavailable("The qualities of this presentation could not be read."),
+                Err(_) => unavailable("Could not read the available qualities."),
             }
         }
         Some(Err(message)) => unavailable(message),

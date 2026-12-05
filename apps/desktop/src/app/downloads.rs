@@ -252,7 +252,7 @@ impl Desktop {
             );
             ui.add_space(6.0);
             ui.label(
-                RichText::new("Select a download to see its progress, source, and folder.")
+                RichText::new("Select a download.")
                     .size(12.0)
                     .color(colors.muted),
             );

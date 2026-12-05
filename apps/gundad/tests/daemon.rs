@@ -236,6 +236,76 @@ async fn a_browser_download_is_queued_and_named_by_the_browser() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_browser_download_repeats_the_session_the_browser_sent() {
+    let directory = tempdir().unwrap();
+    let (address, server) = session_file_server(b"members only", "session=abc").await;
+    let daemon = tokio::spawn(gundad::run_with(
+        directory.path().to_path_buf(),
+        gundad::CredentialKeyring::Disabled,
+    ));
+    let endpoint = wait_for_endpoint(directory.path()).await;
+    let token = load_token(&directory.path().join("gundad-token"))
+        .unwrap()
+        .unwrap();
+    let (mut client, initial) = connect(&endpoint, token.as_str()).await.unwrap();
+    let capture = initial.capture.expect("capture starts with the daemon");
+    let mut extension = TestClient::connect(capture_address(&capture.endpoint), "/capture", None)
+        .await
+        .0;
+    extension
+        .send(&format!(
+            r#"{{"kind":"hello","version":3,"token":"{}","agent":"gundad-test"}}"#,
+            capture.token
+        ))
+        .await;
+    assert!(
+        extension
+            .receive()
+            .await
+            .unwrap()
+            .contains(r#""kind":"ready""#)
+    );
+    extension
+        .send(
+            &serde_json::json!({
+                "kind": "download_browser",
+                "url": format!("http://{address}/private"),
+                "page_url": format!("http://{address}/files"),
+                "filename": "private.txt",
+                "directory": directory.path().display().to_string(),
+                "headers": [
+                    { "name": "Cookie", "value": "session=abc" },
+                    { "name": "Referer", "value": format!("http://{address}/files") },
+                    { "name": "Accept-Language", "value": "en" }
+                ],
+            })
+            .to_string(),
+        )
+        .await;
+    assert!(
+        extension
+            .receive()
+            .await
+            .unwrap()
+            .contains(r#""kind":"download_queued""#)
+    );
+
+    let completed = wait_for_completed(&mut client).await;
+    let job = completed
+        .jobs
+        .iter()
+        .find(|job| job.state == "completed")
+        .unwrap();
+    let output = job.output.as_ref().unwrap().to_path().unwrap();
+    assert_eq!(std::fs::read(&output).unwrap(), b"members only");
+
+    let request = server.await.unwrap().to_ascii_lowercase();
+    assert!(request.contains("referer: http://"));
+    assert!(!request.contains("accept-language"));
+    daemon.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn daemon_inspects_the_qualities_of_a_capture() {
     const MASTER: &str = "#EXTM3U\n\
 #EXT-X-STREAM-INF:BANDWIDTH=1000000,RESOLUTION=640x360\n\
@@ -778,6 +848,35 @@ async fn typed_file_server(
             .await
             .unwrap();
         socket.write_all(body).await.unwrap();
+    });
+    (address, server)
+}
+
+async fn session_file_server(
+    body: &'static [u8],
+    cookie: &'static str,
+) -> (std::net::SocketAddr, tokio::task::JoinHandle<String>) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let server = tokio::spawn(async move {
+        let (mut socket, _) = listener.accept().await.unwrap();
+        let request = read_request(&mut socket).await;
+        let signed_in = request
+            .lines()
+            .any(|line| line.eq_ignore_ascii_case(&format!("cookie: {cookie}")));
+        let response = if signed_in {
+            format!(
+                "HTTP/1.1 200 OK\r\ncontent-length: {}\r\ncontent-type: text/plain\r\nconnection: close\r\n\r\n",
+                body.len()
+            )
+        } else {
+            "HTTP/1.1 403 Forbidden\r\ncontent-length: 0\r\nconnection: close\r\n\r\n".to_owned()
+        };
+        socket.write_all(response.as_bytes()).await.unwrap();
+        if signed_in {
+            socket.write_all(body).await.unwrap();
+        }
+        request
     });
     (address, server)
 }

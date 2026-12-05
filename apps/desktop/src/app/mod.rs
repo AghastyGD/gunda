@@ -345,9 +345,7 @@ impl Desktop {
                 "Restart",
                 !self.busy() && !active_selected && can_restart,
             )
-            .on_hover_text(
-                "Discard saved progress and download again from zero. Existing files are kept.",
-            )
+            .on_hover_text("Download again from the start")
             .clicked()
                 && let Some(view) = &selected
             {
@@ -360,8 +358,7 @@ impl Desktop {
             let mut pause =
                 action_button(ui, Icon::Pause, "Pause", active_selected && pause_supported);
             if active_selected && !pause_supported {
-                pause = pause
-                    .on_disabled_hover_text("This server does not support resuming this download.");
+                pause = pause.on_disabled_hover_text("This server can't pause this download.");
             }
             if pause.clicked()
                 && let Some(id) = self.selected

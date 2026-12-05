@@ -1,3 +1,5 @@
+type CapturedHeader = { name: string; value: string };
+
 type CandidateReport = {
   url: string;
   content_type: string | null;

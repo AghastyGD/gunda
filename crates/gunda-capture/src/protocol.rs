@@ -5,12 +5,6 @@
 //! newer extension keeps working with an older Gunda. An unknown `kind`, on the
 //! other hand, is refused rather than guessed at.
 //!
-//! The protocol carries no cookies and no request headers. The extension
-//! reports *what* the browser asked for; replaying the browser's credentials
-//! would move them into Gunda's process, its logs, and its job database. A
-//! download that needs a session cookie is out of scope until there is a
-//! deliberate place to keep one.
-//!
 //! A browser download can be recorded and queued in one message. The extension
 //! uses that confirmation to cancel the browser's own copy, so a daemon that
 //! does not advertise the capability is left to finish the download itself.
@@ -27,6 +21,8 @@ pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Capability name for recording and queueing a browser download in one step.
 pub const FEATURE_BROWSER_DOWNLOAD: &str = "browser_download";
+
+pub const FEATURE_BROWSER_SESSION: &str = "browser_session";
 
 /// Largest message accepted, in bytes.
 pub use crate::websocket::MAX_MESSAGE_BYTES;
@@ -60,6 +56,22 @@ pub struct CaptureDownloadStatus {
     /// Final path once the download has completed.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub output: Option<String>,
+}
+
+/// A request header the browser sent. `Debug` hides the value.
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapturedHeader {
+    pub name: String,
+    pub value: String,
+}
+
+impl fmt::Debug for CapturedHeader {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("CapturedHeader")
+            .field("name", &self.name)
+            .field("value", &"[REDACTED]")
+            .finish()
+    }
 }
 
 /// Why a report was not turned into a candidate.
@@ -136,6 +148,8 @@ pub enum ClientMessage {
         /// The filename the browser suggested, when it has one.
         #[serde(default)]
         filename: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        headers: Vec<CapturedHeader>,
     },
 
     /// A browser download the extension wants Gunda to take over.
@@ -163,6 +177,8 @@ pub enum ClientMessage {
         /// A destination chosen by the extension, when it has one.
         #[serde(default)]
         directory: Option<String>,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        headers: Vec<CapturedHeader>,
     },
 
     /// A bounded page response for daemon-side extraction.
@@ -329,8 +345,23 @@ mod tests {
                 page_url: "https://example/watch".to_owned(),
                 page_title: None,
                 filename: None,
+                headers: Vec::new(),
             }
         );
+    }
+
+    #[test]
+    fn parses_request_headers_and_hides_their_values_from_debug_output() {
+        let message = parse_client_message(
+            r#"{"kind":"candidate","url":"https://cdn.example/x.mp4","page_url":"https://example/watch","headers":[{"name":"Cookie","value":"session=secret"}]}"#,
+        )
+        .expect("the report is valid");
+
+        let ClientMessage::Candidate { headers, .. } = &message else {
+            panic!("the message is a candidate");
+        };
+        assert_eq!(headers[0].value, "session=secret");
+        assert!(!format!("{message:?}").contains("secret"));
     }
 
     #[test]
@@ -401,6 +432,7 @@ mod tests {
                 page_title: None,
                 filename: Some("report.pdf".into()),
                 directory: None,
+                headers: Vec::new(),
             }
         );
     }

@@ -530,10 +530,7 @@ fn unknown_size_transfer_dialog_does_not_show_a_percentage() {
             );
             if frame == 1 {
                 assert!(output.shapes.iter().any(|shape| {
-                    matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text == "The final size will appear when the download finishes.")
-                }));
-                assert!(output.shapes.iter().any(|shape| {
-                    matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text == "This server does not support resuming this download. Cancelling will stop it permanently.")
+                    matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text == "Size unknown")
                 }));
                 assert!(!output.shapes.iter().any(|shape| {
                     matches!(&shape.shape, egui::Shape::Text(text) if text.galley.job.text.contains('%'))
@@ -848,7 +845,6 @@ fn capture_download_dialog_confirms_start_folder_and_size() {
         has("Ready to download"),
         "missing pending state: {labels:?}"
     );
-    assert!(has("Not started"), "missing start state: {labels:?}");
     assert!(has("Video"), "missing format: {labels:?}");
     assert!(has("File size"), "missing size label: {labels:?}");
     assert!(has("1.2 MiB"), "missing file size: {labels:?}");
@@ -870,7 +866,7 @@ fn capture_panel_reports_a_channel_that_did_not_start() {
     let ctx = egui::Context::default();
     let mut desktop = desktop(Snapshot {
         ready: true,
-        capture_problem: Some("The browser capture channel could not be started.".into()),
+        capture_problem: Some("Browser capture could not start.".into()),
         ..Default::default()
     });
     desktop.update();
@@ -878,9 +874,7 @@ fn capture_panel_reports_a_channel_that_did_not_start() {
     let labels = capture_labels(&ctx, &mut desktop);
 
     assert!(
-        labels
-            .iter()
-            .any(|label| label.contains("could not be started")),
+        labels.iter().any(|label| label.contains("could not start")),
         "missing problem message: {labels:?}"
     );
     assert!(

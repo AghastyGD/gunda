@@ -88,6 +88,11 @@ impl SqliteDownloadRepository {
     pub fn stream_resume_store(&self) -> crate::SqliteStreamResumeStore {
         crate::SqliteStreamResumeStore::new(self.pool.clone())
     }
+
+    #[must_use]
+    pub fn credential_store(&self) -> crate::SqliteCredentialStore {
+        crate::SqliteCredentialStore::new(self.pool.clone())
+    }
 }
 
 impl DownloadRepository for SqliteDownloadRepository {

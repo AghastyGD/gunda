@@ -7,11 +7,11 @@
 
 use std::time::Instant;
 
-use gunda_core::download::{DownloadOrigin, ResourceKind};
+use gunda_core::download::{DownloadOrigin, HeaderSensitivity, RequestHeader, ResourceKind};
 use url::Url;
 
 use crate::extractor::{ExtractedPresentation, MediaVariant};
-use crate::protocol::Refusal;
+use crate::protocol::{CapturedHeader, Refusal};
 
 /// How many candidates are kept before the oldest is evicted.
 pub const DEFAULT_CAPACITY: usize = 256;
@@ -24,6 +24,19 @@ const MAX_CONTENT_TYPE_BYTES: usize = 128;
 
 /// Largest suggested filename kept, in characters.
 const MAX_FILENAME_CHARS: usize = 200;
+
+// Referer is a URL and can carry a token, so it counts as sensitive.
+const KEPT_HEADERS: [(&str, HeaderSensitivity); 5] = [
+    ("cookie", HeaderSensitivity::Sensitive),
+    ("authorization", HeaderSensitivity::Sensitive),
+    ("referer", HeaderSensitivity::Sensitive),
+    ("origin", HeaderSensitivity::Public),
+    ("user-agent", HeaderSensitivity::Public),
+];
+
+const MAX_HEADER_VALUE_BYTES: usize = 16 * 1024;
+
+const MAX_HEADER_BYTES: usize = 32 * 1024;
 
 /// Identifier of a captured candidate.
 pub type CandidateId = u64;
@@ -40,6 +53,7 @@ pub struct Report {
     filename: Option<String>,
     variants: Vec<MediaVariant>,
     media_key: Option<String>,
+    headers: Vec<RequestHeader>,
 }
 
 impl Report {
@@ -86,7 +100,36 @@ impl Report {
             filename: None,
             variants: Vec::new(),
             media_key: None,
+            headers: Vec::new(),
         })
+    }
+
+    /// Keeps the allowed request headers, dropping invalid or repeated ones.
+    #[must_use]
+    pub fn with_headers(mut self, headers: &[CapturedHeader]) -> Self {
+        let mut total = 0_usize;
+        self.headers.clear();
+        for header in headers {
+            let name = header.name.to_ascii_lowercase();
+            let Some((_, sensitivity)) = KEPT_HEADERS.iter().find(|(kept, _)| *kept == name) else {
+                continue;
+            };
+            let value = header.value.trim();
+            if value.is_empty()
+                || value.len() > MAX_HEADER_VALUE_BYTES
+                || total + value.len() > MAX_HEADER_BYTES
+                || value
+                    .bytes()
+                    .any(|byte| byte.is_ascii_control() && byte != b'\t')
+                || self.headers.iter().any(|kept| kept.name() == name)
+            {
+                continue;
+            }
+            total += value.len();
+            self.headers
+                .push(RequestHeader::new(name, value, *sensitivity));
+        }
+        self
     }
 
     /// Keeps the browser's suggested filename as a hint for the destination.
@@ -144,6 +187,7 @@ pub struct Candidate {
     filename: Option<String>,
     variants: Vec<MediaVariant>,
     media_key: Option<String>,
+    headers: Vec<RequestHeader>,
     first_seen: Instant,
     last_seen: Instant,
     seen: u32,
@@ -203,6 +247,11 @@ impl Candidate {
     #[must_use]
     pub fn media_key(&self) -> Option<&str> {
         self.media_key.as_deref()
+    }
+
+    #[must_use]
+    pub fn request_headers(&self) -> &[RequestHeader] {
+        &self.headers
     }
 
     /// The final path segment of the resource URL, still percent-encoded.
@@ -300,6 +349,9 @@ impl Catalog {
             if !report.variants.is_empty() {
                 existing.variants = report.variants;
             }
+            if !report.headers.is_empty() {
+                existing.headers = report.headers;
+            }
             // Only extraction names the post, and it also knows the post's
             // title where a network report only has the tab's.
             if report.media_key.is_some() {
@@ -331,6 +383,7 @@ impl Catalog {
                 filename: report.filename,
                 variants: report.variants,
                 media_key: report.media_key,
+                headers: report.headers,
                 first_seen: now,
                 last_seen: now,
                 seen: 1,
@@ -560,7 +613,7 @@ mod tests {
 
     use super::{Catalog, DEFAULT_CAPACITY, Report, site_page_title};
     use crate::extractor::extract;
-    use crate::protocol::Refusal;
+    use crate::protocol::{CapturedHeader, Refusal};
 
     fn facebook_report(page_title: Option<&str>) -> Report {
         let page_url = Url::parse("https://www.facebook.com/reel/4211").expect("valid URL");
@@ -692,6 +745,74 @@ mod tests {
             .expect_err("a range-marked MP4 is a fragment"),
             Refusal::SegmentStream
         );
+    }
+
+    fn header(name: &str, value: &str) -> CapturedHeader {
+        CapturedHeader {
+            name: name.to_owned(),
+            value: value.to_owned(),
+        }
+    }
+
+    #[test]
+    fn only_access_headers_are_kept_and_credentials_are_sensitive() {
+        let report = Report::new(
+            "https://cdn.example/video.mp4",
+            None,
+            "https://example.com/watch",
+            None,
+        )
+        .expect("the report is valid")
+        .with_headers(&[
+            header("Cookie", "session=1"),
+            header("cookie", "session=2"),
+            header("Referer", "https://example.com/watch"),
+            header("Accept-Language", "en"),
+            header("Authorization", "Bearer a\r\nX-Injected: 1"),
+            header("User-Agent", ""),
+        ]);
+
+        let kept = report
+            .headers
+            .iter()
+            .map(|header| (header.name(), header.value(), header.is_sensitive()))
+            .collect::<Vec<_>>();
+        assert_eq!(
+            kept,
+            [
+                ("cookie", "session=1", true),
+                ("referer", "https://example.com/watch", true),
+            ]
+        );
+    }
+
+    #[test]
+    fn a_later_report_refreshes_the_session_headers() {
+        let report = |cookie: &str| {
+            Report::new(
+                "https://cdn.example/video.mp4",
+                None,
+                "https://example.com/",
+                None,
+            )
+            .expect("the report is valid")
+            .with_headers(&[header("Cookie", cookie)])
+        };
+        let mut catalog = Catalog::new(4);
+        let id = catalog.record(report("old")).id;
+        catalog.record(report("new"));
+        catalog.record(
+            Report::new(
+                "https://cdn.example/video.mp4",
+                None,
+                "https://example.com/",
+                None,
+            )
+            .expect("the report is valid"),
+        );
+
+        let candidate = catalog.get(id).expect("the candidate is kept");
+        assert_eq!(candidate.request_headers()[0].value(), "new");
     }
 
     #[test]
