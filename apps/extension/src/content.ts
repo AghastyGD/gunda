@@ -5,6 +5,9 @@ const REDDIT_POST_PATH = /\/comments\/([a-z0-9]+)(?:\/|$)/i;
 const REDDIT_PLAYLIST_PATH = /\/(?:HLS|DASH)Playlist[^/]*\.(m3u8|mpd)$/i;
 const SHADOW_RESCAN_MS = 500;
 const OVERLAY_LABEL = 'Download';
+const OVERLAY_MARGIN = 8;
+const DRAG_THRESHOLD = 4;
+const OVERLAY_POSITION_KEY = `overlay-position:${location.hostname}`;
 const DOWNLOAD_ICON =
   '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 2.5v6.5m0 0 2.75-2.75M8 9 5.25 6.25M3 12.25h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 const OVERLAY_CSS = `
@@ -24,6 +27,8 @@ const OVERLAY_CSS = `
     color: #e5ebf2;
     font: 600 12px/1 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
     cursor: pointer;
+    touch-action: none;
+    user-select: none;
     box-shadow: 0 2px 10px rgba(0, 0, 0, .35);
     opacity: .9;
     transition: background-color .12s ease, border-color .12s ease, opacity .12s ease;
@@ -31,6 +36,7 @@ const OVERLAY_CSS = `
   .button:hover { background: rgba(35, 44, 56, .96); border-color: #4a5a6c; opacity: 1; }
   .button:focus-visible { outline: 2px solid #519df0; outline-offset: 2px; opacity: 1; }
   .button:disabled { cursor: default; opacity: .62; }
+  .button.dragging { cursor: grabbing; opacity: 1; }
   .button svg { color: #519df0; flex: none; }
   .panel {
     all: initial;
@@ -53,6 +59,8 @@ const OVERLAY_CSS = `
     scrollbar-width: thin;
     scrollbar-color: #374352 transparent;
   }
+  .above .panel { top: auto; bottom: calc(100% + 6px); }
+  .start .panel { right: auto; left: 0; }
   .panel::-webkit-scrollbar { width: 8px; }
   .panel::-webkit-scrollbar-thumb { background: #374352; border-radius: 4px; }
   .group {
@@ -84,13 +92,18 @@ const OVERLAY_CSS = `
 `;
 const overlays = new WeakMap<
   HTMLVideoElement,
-  { host: HTMLElement; button: HTMLButtonElement; panel: HTMLElement }
+  { host: HTMLElement; controls: HTMLElement; button: HTMLButtonElement; panel: HTMLElement }
 >();
 // Videos inside shadow roots are invisible to document queries, so every
 // overlaid video is kept here for repositioning.
 const overlaid = new Set<HTMLVideoElement>();
 const watchedRoots = new WeakSet<ShadowRoot>();
+const draggedButtons = new WeakSet<HTMLButtonElement>();
 let lastShadowScan = 0;
+// Fractions of the range from just outside one edge of the video to just
+// outside the other, shared by every overlay on the site. Null keeps the
+// default corner inside the video.
+let overlayAnchor: { x: number; y: number } | null = null;
 
 function extensionAlive(): boolean {
   try {
@@ -190,8 +203,94 @@ function positionOverlay(video: HTMLVideoElement): void {
   }
 
   overlay.host.style.display = 'block';
-  overlay.host.style.right = `${Math.max(8, window.innerWidth - rect.right + 8)}px`;
-  overlay.host.style.top = `${Math.max(8, rect.top + 8)}px`;
+  const width = overlay.button.offsetWidth;
+  const height = overlay.button.offsetHeight;
+  const left = overlayAnchor
+    ? rect.left - width + overlayAnchor.x * (rect.width + width)
+    : rect.right - width - OVERLAY_MARGIN;
+  const top = overlayAnchor
+    ? rect.top - height + overlayAnchor.y * (rect.height + height)
+    : rect.top + OVERLAY_MARGIN;
+  overlay.host.style.left = `${clamp(left, OVERLAY_MARGIN, window.innerWidth - width - OVERLAY_MARGIN)}px`;
+  overlay.host.style.top = `${clamp(top, OVERLAY_MARGIN, window.innerHeight - height - OVERLAY_MARGIN)}px`;
+  overlay.controls.classList.toggle('start', (overlayAnchor?.x ?? 1) < 0.5);
+  overlay.controls.classList.toggle('above', (overlayAnchor?.y ?? 0) > 0.5);
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(value, max));
+}
+
+function anchorFraction(offset: number, span: number): number {
+  return span > 0 ? clamp(offset / span, 0, 1) : 0;
+}
+
+function dragOverlay(video: HTMLVideoElement, button: HTMLButtonElement, start: PointerEvent): void {
+  if (start.button !== 0) {
+    return;
+  }
+  start.stopPropagation();
+  const origin = button.getBoundingClientRect();
+  let dragging = false;
+  button.setPointerCapture(start.pointerId);
+
+  const move = (event: PointerEvent): void => {
+    const dx = event.clientX - start.clientX;
+    const dy = event.clientY - start.clientY;
+    if (!dragging && Math.hypot(dx, dy) < DRAG_THRESHOLD) {
+      return;
+    }
+    dragging = true;
+    button.classList.add('dragging');
+    const rect = video.getBoundingClientRect();
+    overlayAnchor = {
+      x: anchorFraction(origin.left + dx - rect.left + origin.width, rect.width + origin.width),
+      y: anchorFraction(origin.top + dy - rect.top + origin.height, rect.height + origin.height),
+    };
+    for (const overlaidVideo of overlaid) {
+      positionOverlay(overlaidVideo);
+    }
+  };
+  const end = (): void => {
+    button.removeEventListener('pointermove', move);
+    button.removeEventListener('pointerup', end);
+    button.removeEventListener('pointercancel', end);
+    button.classList.remove('dragging');
+    if (!dragging) {
+      return;
+    }
+    // The click that follows the release belongs to the drag.
+    draggedButtons.add(button);
+    window.setTimeout(() => draggedButtons.delete(button), 0);
+    saveOverlayAnchor();
+  };
+  button.addEventListener('pointermove', move);
+  button.addEventListener('pointerup', end);
+  button.addEventListener('pointercancel', end);
+}
+
+function saveOverlayAnchor(): void {
+  if (!extensionAlive()) {
+    return;
+  }
+  chrome.storage.local.set({ [OVERLAY_POSITION_KEY]: overlayAnchor }).catch(() => undefined);
+}
+
+async function loadOverlayAnchor(): Promise<void> {
+  if (!extensionAlive()) {
+    return;
+  }
+  try {
+    const stored = (await chrome.storage.local.get(OVERLAY_POSITION_KEY))[OVERLAY_POSITION_KEY] as
+      | { x?: unknown; y?: unknown }
+      | undefined;
+    if (typeof stored?.x === 'number' && typeof stored.y === 'number') {
+      overlayAnchor = { x: clamp(stored.x, 0, 1), y: clamp(stored.y, 0, 1) };
+      refreshOverlays();
+    }
+  } catch {
+    // The page keeps the default corner.
+  }
 }
 
 function setButtonLabel(button: HTMLButtonElement, label: string): void {
@@ -537,9 +636,13 @@ function addOverlay(video: HTMLVideoElement): void {
   button.setAttribute('aria-haspopup', 'true');
   button.setAttribute('aria-expanded', 'false');
   button.innerHTML = `${DOWNLOAD_ICON}<span class="label">${OVERLAY_LABEL}</span>`;
+  button.addEventListener('pointerdown', (event) => dragOverlay(video, button, event));
   button.addEventListener('click', (event) => {
     event.preventDefault();
     event.stopPropagation();
+    if (draggedButtons.has(button)) {
+      return;
+    }
     void openFormats(video, button, panel);
   });
 
@@ -548,7 +651,7 @@ function addOverlay(video: HTMLVideoElement): void {
   controls.append(button, panel);
   shadow.append(style, controls);
   document.documentElement.append(host);
-  overlays.set(video, { host, button, panel });
+  overlays.set(video, { host, controls, button, panel });
   overlaid.add(video);
   positionOverlay(video);
   reportRedditVideo(video);
@@ -711,6 +814,7 @@ window.addEventListener('load', () => watchShadowRoots(document), { once: true }
 window.addEventListener('scroll', refreshOverlays, true);
 window.addEventListener('resize', refreshOverlays);
 refreshOverlays();
+void loadOverlayAnchor();
 document.addEventListener(
   'canplay',
   (event) => {
