@@ -332,6 +332,21 @@ function clearFormats(panel: HTMLElement): void {
   panel.style.display = 'none';
 }
 
+function closeFormats(button: HTMLButtonElement, panel: HTMLElement): void {
+  clearFormats(panel);
+  button.setAttribute('aria-expanded', 'false');
+  setOverlayStatus(button, OVERLAY_LABEL);
+}
+
+function closeOpenFormats(except?: EventTarget[]): void {
+  for (const video of overlaid) {
+    const overlay = overlays.get(video);
+    if (overlay?.panel.style.display === 'block' && !except?.includes(overlay.host)) {
+      closeFormats(overlay.button, overlay.panel);
+    }
+  }
+}
+
 async function openDownloadStart(
   button: HTMLButtonElement,
   panel: HTMLElement,
@@ -631,9 +646,7 @@ async function openFormats(
   panel: HTMLElement,
 ): Promise<void> {
   if (panel.style.display === 'block') {
-    clearFormats(panel);
-    button.setAttribute('aria-expanded', 'false');
-    setOverlayStatus(button, OVERLAY_LABEL);
+    closeFormats(button, panel);
     return;
   }
 
@@ -866,6 +879,16 @@ document.addEventListener(
       if (target instanceof Element && target.shadowRoot) {
         watchShadowRoot(target.shadowRoot);
       }
+    }
+  },
+  true,
+);
+document.addEventListener('pointerdown', (event) => closeOpenFormats(event.composedPath()), true);
+document.addEventListener(
+  'keydown',
+  (event) => {
+    if (event.key === 'Escape') {
+      closeOpenFormats();
     }
   },
   true,
