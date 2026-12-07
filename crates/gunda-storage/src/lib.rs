@@ -1,5 +1,6 @@
 //! SQLite persistence adapter for Gunda.
 
+mod captures;
 mod credentials;
 mod http_resume;
 mod path_codec;
@@ -7,6 +8,7 @@ mod repository;
 mod runtime_lease;
 mod stream_resume;
 
+pub use captures::{SqliteCaptureStore, StoredCapture};
 pub use credentials::{
     CREDENTIAL_NONCE_BYTES, MAX_SEALED_CREDENTIAL_BYTES, SealedCredentials, SqliteCredentialStore,
 };

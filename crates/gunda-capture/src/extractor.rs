@@ -7,6 +7,7 @@
 use std::collections::BTreeMap;
 use std::rc::Rc;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use url::Url;
 
@@ -22,7 +23,7 @@ const MAX_NODES: usize = 200_000;
 const MAX_PRESENTATIONS: usize = 16;
 
 /// Largest number of progressive variants retained for one presentation.
-const MAX_VARIANTS: usize = 24;
+pub(crate) const MAX_VARIANTS: usize = 24;
 
 /// Largest media URL accepted from a source.
 const MAX_URL_BYTES: usize = 8 * 1024;
@@ -32,6 +33,8 @@ const MAX_TITLE_CHARS: usize = 200;
 
 /// Largest site media identifier retained for one presentation.
 const MAX_MEDIA_ID_BYTES: usize = 64;
+
+const MAX_SAVED_TEXT_BYTES: usize = 256;
 
 /// One directly downloadable quality of a presentation.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -93,6 +96,63 @@ impl MediaVariant {
         }
 
         String::from("Media")
+    }
+}
+
+/// A variant as written to disk with its candidate.
+#[derive(Serialize, Deserialize)]
+pub(crate) struct SavedVariant {
+    url: String,
+    content_type: Option<String>,
+    width: Option<u32>,
+    height: Option<u32>,
+    bitrate: Option<u64>,
+    size: Option<u64>,
+    codecs: Option<String>,
+    label: Option<String>,
+    rank: u8,
+}
+
+impl MediaVariant {
+    pub(crate) fn saved(&self) -> SavedVariant {
+        SavedVariant {
+            url: self.url.to_string(),
+            content_type: self.content_type.clone(),
+            width: self.width,
+            height: self.height,
+            bitrate: self.bitrate,
+            size: self.size,
+            codecs: self.codecs.clone(),
+            label: self.label.clone(),
+            rank: self.rank,
+        }
+    }
+
+    pub(crate) fn restore(saved: SavedVariant) -> Option<Self> {
+        if saved.url.len() > MAX_URL_BYTES {
+            return None;
+        }
+        let url = Url::parse(&saved.url).ok()?;
+        if !matches!(url.scheme(), "http" | "https") {
+            return None;
+        }
+        let short = |value: Option<String>| {
+            value.filter(|value| {
+                value.len() <= MAX_SAVED_TEXT_BYTES && !value.chars().any(char::is_control)
+            })
+        };
+
+        Some(Self {
+            url,
+            content_type: short(saved.content_type),
+            width: saved.width,
+            height: saved.height,
+            bitrate: saved.bitrate,
+            size: saved.size,
+            codecs: short(saved.codecs),
+            label: short(saved.label),
+            rank: saved.rank,
+        })
     }
 }
 

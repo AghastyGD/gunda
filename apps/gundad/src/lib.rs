@@ -2,7 +2,7 @@
 
 mod credentials;
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 use std::io;
@@ -13,8 +13,8 @@ use std::time::Duration;
 
 use gunda_capture::{
     Candidate, CandidateId, CaptureDownloadStatus, CaptureEvent, CaptureHandle, CaptureServer,
-    FormatsResponse, MediaFormat, MediaVariant, PairingToken, Refusal, endpoint_path,
-    load_or_create_token, save_endpoint, token_path,
+    CapturedHeader, FormatsResponse, MediaFormat, MediaVariant, PairingToken, Refusal,
+    SavedCandidate, endpoint_path, load_or_create_token, save_endpoint, token_path,
 };
 use gunda_core::application::{
     DownloadCancellation, DownloadExecutor, DownloadManager, DownloadManagerError, ExecutionInput,
@@ -31,7 +31,7 @@ use gunda_ipc::{
     CaptureView, ClientMessage, Command, Connection, JobView, NativePath, PROTOCOL_VERSION,
     ServerMessage, Snapshot,
 };
-use gunda_storage::{RuntimeLease, SqliteDownloadRepository};
+use gunda_storage::{RuntimeLease, SqliteCaptureStore, SqliteDownloadRepository, StoredCapture};
 use gunda_stream::{PresentationTrack, StreamExecutor, TrackKind, TrackSize};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -197,6 +197,9 @@ struct Daemon {
     capture: Option<CaptureHandle>,
     capture_problem: Option<String>,
     capture_tracks: Option<CaptureTracks>,
+    capture_store: SqliteCaptureStore,
+    // How many reports each stored capture had when written.
+    stored_captures: HashMap<CandidateId, u32>,
     last_download_directory: Option<PathBuf>,
     inspection_sequence: u64,
     notice: Option<String>,
@@ -809,6 +812,7 @@ pub async fn run_with(directory: PathBuf, keyring: CredentialKeyring) -> Result<
         .map_err(|_| DaemonError::Config("Could not open saved downloads."))?;
     let http_store = repository.http_resume_store();
     let stream_store = repository.stream_resume_store();
+    let capture_store = repository.capture_store();
     let credentials = Arc::new(CredentialVault::new(
         repository.credential_store(),
         match keyring {
@@ -816,6 +820,7 @@ pub async fn run_with(directory: PathBuf, keyring: CredentialKeyring) -> Result<
             CredentialKeyring::Disabled => no_keyring,
         },
     ));
+    let (saved_captures, stored_captures) = load_captures(&capture_store, &credentials).await;
     let manager = Arc::new(
         DownloadManager::start(repository)
             .await
@@ -838,7 +843,7 @@ pub async fn run_with(directory: PathBuf, keyring: CredentialKeyring) -> Result<
             stream_store,
         ),
     });
-    let (capture, capture_problem) = start_capture(&directory).await;
+    let (capture, capture_problem) = start_capture(&directory, saved_captures).await;
     let token = load_or_create_token(&directory.join("gundad-token"))
         .map_err(|_| DaemonError::Config("Could not load the daemon token."))?;
     let listener = TcpListener::bind(("127.0.0.1", 0)).await?;
@@ -867,10 +872,13 @@ pub async fn run_with(directory: PathBuf, keyring: CredentialKeyring) -> Result<
         capture,
         capture_problem,
         capture_tracks: None,
+        capture_store,
+        stored_captures,
         last_download_directory: None,
         inspection_sequence: 0,
         notice: None,
     };
+    daemon.store_captures().await;
     publish_snapshot(&daemon, &snapshot_tx).await?;
 
     loop {
@@ -900,7 +908,41 @@ pub async fn run_with(directory: PathBuf, keyring: CredentialKeyring) -> Result<
     Ok(())
 }
 
-async fn start_capture(directory: &Path) -> (Option<CaptureHandle>, Option<String>) {
+// Every loaded id starts as unwritten, so the first store rewrites what was
+// restored and deletes what was not.
+async fn load_captures(
+    store: &SqliteCaptureStore,
+    credentials: &CredentialVault,
+) -> (Vec<SavedCandidate>, HashMap<CandidateId, u32>) {
+    let Ok(stored) = store.all().await else {
+        return (Vec::new(), HashMap::new());
+    };
+    let ids = stored.iter().map(|capture| (capture.id, 0)).collect();
+    let mut saved = Vec::with_capacity(stored.len());
+    for capture in stored {
+        let headers = match &capture.credentials {
+            Some(sealed) => credentials.open_capture(capture.id, sealed).await,
+            None => Vec::new(),
+        };
+        saved.push(SavedCandidate {
+            id: capture.id,
+            record: capture.record,
+            headers: headers
+                .iter()
+                .map(|header| CapturedHeader {
+                    name: header.name().to_owned(),
+                    value: header.value().to_owned(),
+                })
+                .collect(),
+        });
+    }
+    (saved, ids)
+}
+
+async fn start_capture(
+    directory: &Path,
+    saved: Vec<SavedCandidate>,
+) -> (Option<CaptureHandle>, Option<String>) {
     let token = match load_or_create_token(&token_path(directory)) {
         Ok(token) => token,
         Err(_) => {
@@ -919,7 +961,8 @@ async fn start_capture(directory: &Path) -> (Option<CaptureHandle>, Option<Strin
     };
 
     match bound {
-        Ok((server, handle)) => {
+        Ok((mut server, handle)) => {
+            server.restore(saved);
             if save_endpoint(&endpoint_path(directory), &handle.endpoint()).is_err() {
                 return (
                     None,
@@ -948,7 +991,7 @@ impl Daemon {
         event: Result<CaptureEvent, gunda_capture::CaptureError>,
     ) {
         match event {
-            Ok(CaptureEvent::Changed) => {}
+            Ok(CaptureEvent::Changed) => self.store_captures().await,
             Ok(CaptureEvent::FormatsRequested { candidate, reply }) => {
                 let formats = self.formats_for_candidate(&candidate).await;
                 let _ = reply.send(formats);
@@ -1148,6 +1191,43 @@ impl Daemon {
                     Some(&extension),
                 ),
             })
+        }
+    }
+
+    async fn store_captures(&mut self) {
+        let Some(capture) = &self.capture else {
+            return;
+        };
+        let view = capture.view();
+        let current: HashSet<CandidateId> = view.candidates().iter().map(Candidate::id).collect();
+        let gone: Vec<CandidateId> = self
+            .stored_captures
+            .keys()
+            .copied()
+            .filter(|id| !current.contains(id))
+            .collect();
+        for id in gone {
+            if self.capture_store.delete(id).await.is_ok() {
+                self.stored_captures.remove(&id);
+            }
+        }
+
+        for candidate in view.candidates() {
+            let id = candidate.id();
+            if self.stored_captures.get(&id) == Some(&candidate.seen()) {
+                continue;
+            }
+            let capture = StoredCapture {
+                id,
+                record: candidate.saved_record(),
+                credentials: self
+                    .credentials
+                    .seal_capture(id, candidate.request_headers())
+                    .await,
+            };
+            if self.capture_store.save(&capture).await.is_ok() {
+                self.stored_captures.insert(id, candidate.seen());
+            }
         }
     }
 

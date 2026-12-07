@@ -54,7 +54,7 @@ impl CredentialVault {
         self.memory().insert(id, headers.clone());
 
         let sealed = match self.key().await {
-            Some(key) => seal(key, &self.random, id, &headers),
+            Some(key) => seal(key, &self.random, record_aad(id), &headers),
             None => None,
         };
         match sealed {
@@ -77,7 +77,7 @@ impl CredentialVault {
             return Vec::new();
         };
         let opened = match self.key().await {
-            Some(key) => open(key, id, &sealed),
+            Some(key) => open(key, record_aad(id), &sealed),
             None => None,
         };
         let Some(headers) = opened else {
@@ -101,6 +101,28 @@ impl CredentialVault {
         };
         for id in ids.into_iter().filter(|id| !needed(*id)) {
             self.forget(id).await;
+        }
+    }
+
+    pub(crate) async fn seal_capture(
+        &self,
+        id: u64,
+        headers: &[RequestHeader],
+    ) -> Option<SealedCredentials> {
+        if headers.is_empty() {
+            return None;
+        }
+        seal(self.key().await?, &self.random, capture_aad(id), headers)
+    }
+
+    pub(crate) async fn open_capture(
+        &self,
+        id: u64,
+        sealed: &SealedCredentials,
+    ) -> Vec<RequestHeader> {
+        match self.key().await {
+            Some(key) => open(key, capture_aad(id), sealed).unwrap_or_default(),
+            None => Vec::new(),
         }
     }
 
@@ -169,34 +191,38 @@ fn record_aad(id: DownloadId) -> Aad<[u8; 8]> {
     Aad::from(id.value().to_be_bytes())
 }
 
-fn seal(
+// The prefix keeps a capture record from opening as a download's, and back.
+fn capture_aad(id: u64) -> Aad<[u8; 16]> {
+    let mut aad = [0; 16];
+    aad[..8].copy_from_slice(b"capture\0");
+    aad[8..].copy_from_slice(&id.to_be_bytes());
+    Aad::from(aad)
+}
+
+fn seal<A: AsRef<[u8]>>(
     key: &LessSafeKey,
     random: &SystemRandom,
-    id: DownloadId,
+    aad: Aad<A>,
     headers: &[RequestHeader],
 ) -> Option<SealedCredentials> {
     let mut record = encode(headers)?;
     let mut nonce = [0; CREDENTIAL_NONCE_BYTES];
     random.fill(&mut nonce).ok()?;
-    key.seal_in_place_append_tag(
-        Nonce::assume_unique_for_key(nonce),
-        record_aad(id),
-        &mut record,
-    )
-    .ok()?;
+    key.seal_in_place_append_tag(Nonce::assume_unique_for_key(nonce), aad, &mut record)
+        .ok()?;
     SealedCredentials::new(nonce, record).ok()
 }
 
-fn open(
+fn open<A: AsRef<[u8]>>(
     key: &LessSafeKey,
-    id: DownloadId,
+    aad: Aad<A>,
     sealed: &SealedCredentials,
 ) -> Option<Vec<RequestHeader>> {
     let mut record = sealed.sealed().to_vec();
     let headers = key
         .open_in_place(
             Nonce::assume_unique_for_key(*sealed.nonce()),
-            record_aad(id),
+            aad,
             &mut record,
         )
         .ok()
@@ -389,5 +415,36 @@ mod tests {
         vault.retain(|id| id == kept).await;
 
         assert_eq!(store.ids().await.expect("ids load"), [kept]);
+    }
+
+    #[tokio::test]
+    async fn capture_credentials_open_only_for_the_same_capture() {
+        let (_directory, repository, download, _) = repository().await;
+        let vault = CredentialVault::new(repository.credential_store(), fixed_key);
+        let sealed = vault
+            .seal_capture(download.value().unsigned_abs(), &cookie("session=secret"))
+            .await
+            .expect("capture credentials are sealed");
+        assert!(
+            !sealed
+                .sealed()
+                .windows(b"secret".len())
+                .any(|window| window == b"secret")
+        );
+
+        let restarted = CredentialVault::new(repository.credential_store(), fixed_key);
+        let id = download.value().unsigned_abs();
+        assert_eq!(
+            restarted.open_capture(id, &sealed).await,
+            cookie("session=secret")
+        );
+        assert!(restarted.open_capture(id + 1, &sealed).await.is_empty());
+
+        repository
+            .credential_store()
+            .save(download, &sealed)
+            .await
+            .expect("saves");
+        assert!(restarted.headers(download).await.is_empty());
     }
 }
