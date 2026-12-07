@@ -53,12 +53,6 @@
         margin: 0;
       }
 
-      .lead {
-        color: var(--muted);
-        margin: 6px 0 0;
-        max-width: 46ch;
-      }
-
       .status {
         color: var(--muted);
         font-size: 12px;
@@ -205,11 +199,7 @@
   </head>
   <body>
     <h1>Gunda Capture</h1>
-    <p class="lead">
-      Gunda pairs automatically once the desktop app has run. Use these fields only if it did not.
-    </p>
-
-    <div class="status" id="status">Not started yet.</div>
+    <div class="status" id="status">Not connected</div>
 
     <h2>Pairing</h2>
     <div class="field">
@@ -232,19 +222,18 @@
       <span>Use the browser session for protected downloads</span>
     </label>
     <p class="hint">
-      Gunda sends your cookies for a file only back to the site that served it, so it can download
-      what you can open in the browser. They are kept encrypted until the download finishes.
+      Sends your cookies only to the site the file comes from.
     </p>
 
     <details class="diagnostics">
       <summary>Diagnostics</summary>
       <div class="card">
         <span class="label">Activity</span>
-        <div class="value" id="stats">Nothing reported yet.</div>
+        <div class="value" id="stats">None</div>
       </div>
       <div class="card">
         <span class="label">Last browser download</span>
-        <div class="value" id="last-download">None seen yet.</div>
+        <div class="value" id="last-download">None</div>
       </div>
     </details>
 

@@ -162,7 +162,7 @@ async fn run_connected(
                         .await
                         .is_err()
                 {
-                    return Err("Could not send the command to Gundad.");
+                    return Err("Could not connect to Gunda.");
                 }
                 snapshot.busy = false;
                 publish(sender, ctx, snapshot.clone());
@@ -367,7 +367,7 @@ pub(super) async fn connect_daemon(directory: &Path) -> Result<ConnectedDaemon, 
         }
     }
 
-    Err("Could not connect to Gundad.")
+    Err("Could not connect to Gunda.")
 }
 
 async fn try_connect(directory: &Path) -> Result<ConnectedDaemon, gunda_ipc::IpcError> {

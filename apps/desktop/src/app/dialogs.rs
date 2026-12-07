@@ -495,7 +495,7 @@ impl Desktop {
                         .clicked()
                         && !self.backend.pause(view.id)
                     {
-                        self.error = Some("This download cannot be paused safely.".into());
+                        self.error = Some("This download cannot be paused.".into());
                     }
                 } else {
                     if view.state == DownloadState::Completed

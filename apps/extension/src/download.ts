@@ -585,7 +585,7 @@ if (Number.isSafeInteger(downloadId) && downloadId > 0) {
   filenameInput.value = parameters.get('filename') ?? 'download.mp4';
   directoryInput.value = parameters.get('directory') ?? '';
   if (!parameters.get('page_url') || !Number.isSafeInteger(captureId) || captureId < 0) {
-    setupFailure.textContent = 'This format is no longer available. Close this window and choose it again.';
+    setupFailure.textContent = 'This format is no longer available.';
     startButton.disabled = true;
   }
 }

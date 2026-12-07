@@ -240,7 +240,7 @@ async fn missing_resume_data_offers_restart_and_rejects_stale_resume_commands() 
                 .error
                 .as_deref()
                 .unwrap()
-                .contains("Restart")
+                .contains("start over")
         );
         backend.send(Command::Resume(id)).unwrap();
         let rejected = wait_for(&mut backend, |snapshot| {
@@ -248,7 +248,7 @@ async fn missing_resume_data_offers_restart_and_rejects_stale_resume_commands() 
                 && snapshot
                     .notice
                     .as_deref()
-                    .is_some_and(|notice| notice.contains("Use Restart"))
+                    .is_some_and(|notice| notice.contains("start over"))
         })
         .await;
         assert_eq!(rejected.jobs[0].state, DownloadState::Interrupted);

@@ -345,7 +345,7 @@ struct Engines {
 async fn initialize(directory: PathBuf) -> Result<Initialized, &'static str> {
     std::fs::create_dir_all(&directory).map_err(|_| "Could not create Gunda's data folder.")?;
     let lease = RuntimeLease::acquire(directory.join("gunda.runtime.lock"))
-        .map_err(|_| "Could not open Gunda's data folder. Close any other Gunda window and check folder permissions.")?;
+        .map_err(|_| "Could not open Gunda's data folder.")?;
     let repository = SqliteDownloadRepository::open(directory.join("gunda.sqlite3"))
         .await
         .map_err(|_| "Could not open saved downloads. Check the application data folder.")?;
@@ -379,10 +379,7 @@ async fn start_capture(directory: &Path) -> (Option<CaptureHandle>, Option<Strin
     let token = match load_or_create_token(&token_path(directory)) {
         Ok(token) => token,
         Err(_) => {
-            return (
-                None,
-                Some("Browser capture could not start. Check the application data folder.".into()),
-            );
+            return (None, Some("Browser capture could not start.".into()));
         }
     };
 
@@ -539,7 +536,7 @@ async fn run(
                 if let Some(handle) = &capture
                     && handle.remove(id).await.is_err()
                 {
-                    snapshot.notice = Some("The capture could not be dismissed.".into());
+                    snapshot.notice = Some("The video could not be removed from the list.".into());
                 }
                 snapshot.busy = false;
                 publish(&sender, &ctx, snapshot.clone());
@@ -551,7 +548,7 @@ async fn run(
                     && let Some(control) = active.get(&id)
                     && !control.request_pause()
                 {
-                    snapshot.notice = Some("This download cannot be paused safely.".into());
+                    snapshot.notice = Some("This download cannot be paused.".into());
                 }
                 snapshot.busy = false;
                 publish(&sender, &ctx, snapshot.clone());
@@ -633,7 +630,7 @@ async fn run(
                         .map_err(|_| "Could not save the new download.")
                 }
                 Some(Err(message)) => Err(message),
-                None => Err("That capture is no longer in the list."),
+                None => Err("That video is no longer in the list."),
             },
             Command::Resume(id) => {
                 let engine = engine_of(&manager, id);
@@ -650,12 +647,8 @@ async fn run(
                         .await
                         .map(|_| id)
                         .map_err(|_| "This download cannot be resumed."),
-                    Ok(false) => Err(
-                        "Saved progress is unavailable. Use Restart to download again from zero.",
-                    ),
-                    Err(_) => Err(
-                        "Could not check saved progress. Check the application data folder and try again.",
-                    ),
+                    Ok(false) => Err("This download must start over."),
+                    Err(_) => Err("Could not resume this download."),
                 }
             }
             Command::Retry(id) => manager
@@ -687,7 +680,7 @@ async fn run(
                         };
 
                         if reset {
-                            Err("The previous download data could not be cleared safely.")
+                            Err("The previous download data could not be cleared.")
                         } else {
                             manager
                                 .restart(id)
@@ -839,7 +832,7 @@ impl WorkerCoordinator<'_> {
                                 cleanup_pending,
                             },
                         );
-                        self.snapshot.notice = Some("The file was saved. Use Save status to update its download record without downloading again.".into());
+                        self.snapshot.notice = Some("The file was saved.".into());
                     }
                     Err(_) => {
                         self.snapshot.notice =
@@ -1067,7 +1060,7 @@ async fn inspect_capture(
             }
         }
         Some(Err(message)) => unavailable(message),
-        None => unavailable("That capture is no longer in the list."),
+        None => unavailable("That video is no longer in the list."),
     }
 }
 
@@ -1224,11 +1217,14 @@ async fn idle_views(
                 | gunda_core::download::DownloadState::Interrupted
         ) && !view.resume_available
         {
-            view.error = Some(if availability.is_err() {
-                "Could not check saved progress. Check the application data folder and try again."
-            } else {
-                "Saved progress is unavailable. Use Restart to download again from zero."
-            }.into());
+            view.error = Some(
+                if availability.is_err() {
+                    "Could not resume this download."
+                } else {
+                    "This download must start over."
+                }
+                .into(),
+            );
         }
         views.push(view);
     }
