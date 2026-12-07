@@ -364,7 +364,7 @@ impl Desktop {
                 && let Some(id) = self.selected
                 && !self.backend.pause(id)
             {
-                self.error = Some("This download cannot be paused safely.".into());
+                self.error = Some("This download cannot be paused.".into());
             }
             if action_button(
                 ui,

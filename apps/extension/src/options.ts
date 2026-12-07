@@ -43,7 +43,7 @@ function channelLabel(state: string): string {
 
 function describe(value: unknown): string {
   if (!value || typeof value !== 'object') {
-    return 'Not started yet.';
+    return 'Not connected';
   }
 
   const status = value as Partial<ChannelStatus>;
@@ -71,14 +71,14 @@ const STAT_LABELS: Record<string, string> = {
 
 function describeStats(value: unknown): string {
   if (!value || typeof value !== 'object') {
-    return 'Nothing reported yet.';
+    return 'None';
   }
   const entries = Object.entries(value);
   return entries.length
     ? entries
         .map(([kind, count]) => `${STAT_LABELS[kind] ?? kind}: ${String(count)}`)
         .join('\n')
-    : 'Nothing reported yet.';
+    : 'None';
 }
 
 const OUTCOME_LABELS: Record<string, string> = {
@@ -90,7 +90,7 @@ const OUTCOME_LABELS: Record<string, string> = {
 
 function describeLastDownload(value: unknown): string {
   if (!value || typeof value !== 'object') {
-    return 'None seen yet.';
+    return 'None';
   }
 
   const download = value as Partial<BrowserDownloadDiagnostic>;

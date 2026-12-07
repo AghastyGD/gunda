@@ -5,6 +5,12 @@ const REDDIT_POST_PATH = /\/comments\/([a-z0-9]+)(?:\/|$)/i;
 const REDDIT_PLAYLIST_PATH = /\/(?:HLS|DASH)Playlist[^/]*\.(m3u8|mpd)$/i;
 const SHADOW_RESCAN_MS = 500;
 const OVERLAY_LABEL = 'Download';
+const OVERLAY_MARGIN = 8;
+const DRAG_THRESHOLD = 4;
+const FORMATS_FRESH_MS = 30_000;
+const FORMATS_RETRY_MS = 1500;
+const HOVER_LOOKUP_MS = 400;
+const OVERLAY_POSITION_KEY = `overlay-position:${location.hostname}`;
 const DOWNLOAD_ICON =
   '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 2.5v6.5m0 0 2.75-2.75M8 9 5.25 6.25M3 12.25h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 const OVERLAY_CSS = `
@@ -24,6 +30,8 @@ const OVERLAY_CSS = `
     color: #e5ebf2;
     font: 600 12px/1 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
     cursor: pointer;
+    touch-action: none;
+    user-select: none;
     box-shadow: 0 2px 10px rgba(0, 0, 0, .35);
     opacity: .9;
     transition: background-color .12s ease, border-color .12s ease, opacity .12s ease;
@@ -31,6 +39,7 @@ const OVERLAY_CSS = `
   .button:hover { background: rgba(35, 44, 56, .96); border-color: #4a5a6c; opacity: 1; }
   .button:focus-visible { outline: 2px solid #519df0; outline-offset: 2px; opacity: 1; }
   .button:disabled { cursor: default; opacity: .62; }
+  .button.dragging { cursor: grabbing; opacity: 1; }
   .button svg { color: #519df0; flex: none; }
   .panel {
     all: initial;
@@ -53,6 +62,8 @@ const OVERLAY_CSS = `
     scrollbar-width: thin;
     scrollbar-color: #374352 transparent;
   }
+  .above .panel { top: auto; bottom: calc(100% + 6px); }
+  .start .panel { right: auto; left: 0; }
   .panel::-webkit-scrollbar { width: 8px; }
   .panel::-webkit-scrollbar-thumb { background: #374352; border-radius: 4px; }
   .group {
@@ -84,13 +95,23 @@ const OVERLAY_CSS = `
 `;
 const overlays = new WeakMap<
   HTMLVideoElement,
-  { host: HTMLElement; button: HTMLButtonElement; panel: HTMLElement }
+  { host: HTMLElement; controls: HTMLElement; button: HTMLButtonElement; panel: HTMLElement }
 >();
 // Videos inside shadow roots are invisible to document queries, so every
 // overlaid video is kept here for repositioning.
 const overlaid = new Set<HTMLVideoElement>();
 const watchedRoots = new WeakSet<ShadowRoot>();
+const draggedButtons = new WeakSet<HTMLButtonElement>();
+const formatLookups = new WeakMap<
+  HTMLVideoElement,
+  { key: string; at: number; result: Promise<FormatResponse | undefined> }
+>();
+const hoverLookups = new WeakMap<HTMLVideoElement, number>();
 let lastShadowScan = 0;
+// Fractions of the range from just outside one edge of the video to just
+// outside the other, shared by every overlay on the site. Null keeps the
+// default corner inside the video.
+let overlayAnchor: { x: number; y: number } | null = null;
 
 function extensionAlive(): boolean {
   try {
@@ -190,8 +211,94 @@ function positionOverlay(video: HTMLVideoElement): void {
   }
 
   overlay.host.style.display = 'block';
-  overlay.host.style.right = `${Math.max(8, window.innerWidth - rect.right + 8)}px`;
-  overlay.host.style.top = `${Math.max(8, rect.top + 8)}px`;
+  const width = overlay.button.offsetWidth;
+  const height = overlay.button.offsetHeight;
+  const left = overlayAnchor
+    ? rect.left - width + overlayAnchor.x * (rect.width + width)
+    : rect.right - width - OVERLAY_MARGIN;
+  const top = overlayAnchor
+    ? rect.top - height + overlayAnchor.y * (rect.height + height)
+    : rect.top + OVERLAY_MARGIN;
+  overlay.host.style.left = `${clamp(left, OVERLAY_MARGIN, window.innerWidth - width - OVERLAY_MARGIN)}px`;
+  overlay.host.style.top = `${clamp(top, OVERLAY_MARGIN, window.innerHeight - height - OVERLAY_MARGIN)}px`;
+  overlay.controls.classList.toggle('start', (overlayAnchor?.x ?? 1) < 0.5);
+  overlay.controls.classList.toggle('above', (overlayAnchor?.y ?? 0) > 0.5);
+}
+
+function clamp(value: number, min: number, max: number): number {
+  return Math.max(min, Math.min(value, max));
+}
+
+function anchorFraction(offset: number, span: number): number {
+  return span > 0 ? clamp(offset / span, 0, 1) : 0;
+}
+
+function dragOverlay(video: HTMLVideoElement, button: HTMLButtonElement, start: PointerEvent): void {
+  if (start.button !== 0) {
+    return;
+  }
+  start.stopPropagation();
+  const origin = button.getBoundingClientRect();
+  let dragging = false;
+  button.setPointerCapture(start.pointerId);
+
+  const move = (event: PointerEvent): void => {
+    const dx = event.clientX - start.clientX;
+    const dy = event.clientY - start.clientY;
+    if (!dragging && Math.hypot(dx, dy) < DRAG_THRESHOLD) {
+      return;
+    }
+    dragging = true;
+    button.classList.add('dragging');
+    const rect = video.getBoundingClientRect();
+    overlayAnchor = {
+      x: anchorFraction(origin.left + dx - rect.left + origin.width, rect.width + origin.width),
+      y: anchorFraction(origin.top + dy - rect.top + origin.height, rect.height + origin.height),
+    };
+    for (const overlaidVideo of overlaid) {
+      positionOverlay(overlaidVideo);
+    }
+  };
+  const end = (): void => {
+    button.removeEventListener('pointermove', move);
+    button.removeEventListener('pointerup', end);
+    button.removeEventListener('pointercancel', end);
+    button.classList.remove('dragging');
+    if (!dragging) {
+      return;
+    }
+    // The click that follows the release belongs to the drag.
+    draggedButtons.add(button);
+    window.setTimeout(() => draggedButtons.delete(button), 0);
+    saveOverlayAnchor();
+  };
+  button.addEventListener('pointermove', move);
+  button.addEventListener('pointerup', end);
+  button.addEventListener('pointercancel', end);
+}
+
+function saveOverlayAnchor(): void {
+  if (!extensionAlive()) {
+    return;
+  }
+  chrome.storage.local.set({ [OVERLAY_POSITION_KEY]: overlayAnchor }).catch(() => undefined);
+}
+
+async function loadOverlayAnchor(): Promise<void> {
+  if (!extensionAlive()) {
+    return;
+  }
+  try {
+    const stored = (await chrome.storage.local.get(OVERLAY_POSITION_KEY))[OVERLAY_POSITION_KEY] as
+      | { x?: unknown; y?: unknown }
+      | undefined;
+    if (typeof stored?.x === 'number' && typeof stored.y === 'number') {
+      overlayAnchor = { x: clamp(stored.x, 0, 1), y: clamp(stored.y, 0, 1) };
+      refreshOverlays();
+    }
+  } catch {
+    // The page keeps the default corner.
+  }
 }
 
 function setButtonLabel(button: HTMLButtonElement, label: string): void {
@@ -223,6 +330,21 @@ function setOverlayStatus(
 function clearFormats(panel: HTMLElement): void {
   panel.replaceChildren();
   panel.style.display = 'none';
+}
+
+function closeFormats(button: HTMLButtonElement, panel: HTMLElement): void {
+  clearFormats(panel);
+  button.setAttribute('aria-expanded', 'false');
+  setOverlayStatus(button, OVERLAY_LABEL);
+}
+
+function closeOpenFormats(except?: EventTarget[]): void {
+  for (const video of overlaid) {
+    const overlay = overlays.get(video);
+    if (overlay?.panel.style.display === 'block' && !except?.includes(overlay.host)) {
+      closeFormats(overlay.button, overlay.panel);
+    }
+  }
 }
 
 async function openDownloadStart(
@@ -465,45 +587,85 @@ function mediaPage(video: HTMLVideoElement): string | null {
   return null;
 }
 
+function hasFormats(
+  response: FormatResponse | undefined,
+): response is Extract<FormatResponse, { kind: 'formats' }> {
+  return response?.kind === 'formats' && response.formats.length > 0;
+}
+
+function listFormats(video: HTMLVideoElement): Promise<FormatResponse | undefined> {
+  const page = mediaPage(video);
+  return sendRuntimeMessage<FormatResponse>(
+    page ? { kind: 'list-formats', page_url: page } : { kind: 'list-formats' },
+  );
+}
+
+// Media the page has not reported yet is asked for once before giving up.
+async function lookupFormats(video: HTMLVideoElement): Promise<FormatResponse | undefined> {
+  const first = await listFormats(video);
+  const missing =
+    first?.kind === 'formats' || (first?.kind === 'unavailable' && first.reason === 'no_capture');
+  if (hasFormats(first) || !missing) {
+    return first;
+  }
+  reportRedditVideo(video);
+  window.postMessage(
+    { source: 'gunda-page', kind: 'refresh' } satisfies PageRefresh,
+    location.origin,
+  );
+  await new Promise((resolve) => setTimeout(resolve, FORMATS_RETRY_MS));
+  return listFormats(video);
+}
+
+// Shorts and Reels reuse one video element, so a list belongs to the page it was found on.
+function findFormats(video: HTMLVideoElement): Promise<FormatResponse | undefined> {
+  const key = `${location.href} ${mediaPage(video) ?? ''}`;
+  const cached = formatLookups.get(video);
+  if (cached && cached.key === key && Date.now() - cached.at < FORMATS_FRESH_MS) {
+    return cached.result;
+  }
+  const lookup = { key, at: Date.now(), result: lookupFormats(video) };
+  formatLookups.set(video, lookup);
+  void lookup.result.then((response) => {
+    if (!hasFormats(response) && formatLookups.get(video) === lookup) {
+      formatLookups.delete(video);
+    }
+  });
+  return lookup.result;
+}
+
+function prefetchFormats(video: HTMLVideoElement): void {
+  if (overlays.get(video)?.host.style.display === 'block') {
+    void findFormats(video);
+  }
+}
+
 async function openFormats(
   video: HTMLVideoElement,
   button: HTMLButtonElement,
   panel: HTMLElement,
 ): Promise<void> {
   if (panel.style.display === 'block') {
-    clearFormats(panel);
-    button.setAttribute('aria-expanded', 'false');
-    setOverlayStatus(button, OVERLAY_LABEL);
+    closeFormats(button, panel);
     return;
   }
 
   setOverlayStatus(button, 'Finding formats', { busy: true });
   button.setAttribute('aria-expanded', 'false');
   clearFormats(panel);
-  reportRedditVideo(video);
-  window.postMessage(
-    { source: 'gunda-page', kind: 'refresh' } satisfies PageRefresh,
-    location.origin,
-  );
-  await new Promise((resolve) => setTimeout(resolve, 1500));
 
-  const page = mediaPage(video);
-  const response = await sendRuntimeMessage<FormatResponse>(
-    page ? { kind: 'list-formats', page_url: page } : { kind: 'list-formats' },
-  );
-  if (response) {
-    if (response?.kind === 'formats' && response.formats.length > 0) {
-      showFormats(
-        button,
-        panel,
-        response.capture_id,
-        response.formats,
-        response.directory,
-        response.filename,
-      );
-    } else {
-      setOverlayStatus(button, 'No formats', { resetAfter: 2600 });
-    }
+  const response = await findFormats(video);
+  if (hasFormats(response)) {
+    showFormats(
+      button,
+      panel,
+      response.capture_id,
+      response.formats,
+      response.directory,
+      response.filename,
+    );
+  } else if (response) {
+    setOverlayStatus(button, 'No formats', { resetAfter: 2600 });
   } else {
     setOverlayStatus(button, 'Try again', { resetAfter: 3000 });
   }
@@ -537,9 +699,14 @@ function addOverlay(video: HTMLVideoElement): void {
   button.setAttribute('aria-haspopup', 'true');
   button.setAttribute('aria-expanded', 'false');
   button.innerHTML = `${DOWNLOAD_ICON}<span class="label">${OVERLAY_LABEL}</span>`;
+  button.addEventListener('pointerenter', () => prefetchFormats(video));
+  button.addEventListener('pointerdown', (event) => dragOverlay(video, button, event));
   button.addEventListener('click', (event) => {
     event.preventDefault();
     event.stopPropagation();
+    if (draggedButtons.has(button)) {
+      return;
+    }
     void openFormats(video, button, panel);
   });
 
@@ -548,8 +715,17 @@ function addOverlay(video: HTMLVideoElement): void {
   controls.append(button, panel);
   shadow.append(style, controls);
   document.documentElement.append(host);
-  overlays.set(video, { host, button, panel });
+  overlays.set(video, { host, controls, button, panel });
   overlaid.add(video);
+  video.addEventListener('playing', () => prefetchFormats(video));
+  video.addEventListener('pointerenter', () => {
+    window.clearTimeout(hoverLookups.get(video));
+    hoverLookups.set(
+      video,
+      window.setTimeout(() => prefetchFormats(video), HOVER_LOOKUP_MS),
+    );
+  });
+  video.addEventListener('pointerleave', () => window.clearTimeout(hoverLookups.get(video)));
   positionOverlay(video);
   reportRedditVideo(video);
 }
@@ -707,10 +883,21 @@ document.addEventListener(
   },
   true,
 );
+document.addEventListener('pointerdown', (event) => closeOpenFormats(event.composedPath()), true);
+document.addEventListener(
+  'keydown',
+  (event) => {
+    if (event.key === 'Escape') {
+      closeOpenFormats();
+    }
+  },
+  true,
+);
 window.addEventListener('load', () => watchShadowRoots(document), { once: true });
 window.addEventListener('scroll', refreshOverlays, true);
 window.addEventListener('resize', refreshOverlays);
 refreshOverlays();
+void loadOverlayAnchor();
 document.addEventListener(
   'canplay',
   (event) => {

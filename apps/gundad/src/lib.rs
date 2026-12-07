@@ -304,7 +304,7 @@ impl Daemon {
             return if control.request_pause() {
                 Ok(())
             } else {
-                Err("This download cannot be paused safely.".into())
+                Err("This download cannot be paused.".into())
             };
         }
 
@@ -331,9 +331,7 @@ impl Daemon {
         .map_err(|_| "Could not check saved progress.".to_string())?;
 
         if !available {
-            return Err(
-                "Saved progress is unavailable. Use Restart to download again from zero.".into(),
-            );
+            return Err("This download must start over.".into());
         }
 
         self.manager
@@ -388,7 +386,7 @@ impl Daemon {
                 .is_err(),
         };
         if reset {
-            return Err("The previous download data could not be cleared safely.".into());
+            return Err("The previous download data could not be cleared.".into());
         }
 
         self.manager
@@ -549,7 +547,7 @@ impl Daemon {
         self.capture_handle()?
             .remove(id)
             .await
-            .map_err(|_| "The capture could not be dismissed.".to_string())?;
+            .map_err(|_| "The video could not be removed from the list.".to_string())?;
         if self
             .capture_tracks
             .as_ref()
@@ -583,7 +581,7 @@ impl Daemon {
             .view()
             .get(id)
             .cloned()
-            .ok_or_else(|| "That capture is no longer in the list.".to_string())?;
+            .ok_or_else(|| "That video is no longer in the list.".to_string())?;
         let engine = capture_engine(&candidate)?;
 
         Ok(Captured {
@@ -701,7 +699,7 @@ impl Daemon {
                                 cleanup_pending,
                             },
                         );
-                        self.notice = Some("The file was saved. Use Save status to update its download record without downloading again.".into());
+                        self.notice = Some("The file was saved.".into());
                     }
                     Err(_) => {
                         self.notice =
@@ -906,10 +904,7 @@ async fn start_capture(directory: &Path) -> (Option<CaptureHandle>, Option<Strin
     let token = match load_or_create_token(&token_path(directory)) {
         Ok(token) => token,
         Err(_) => {
-            return (
-                None,
-                Some("Browser capture could not start. Check the application data folder.".into()),
-            );
+            return (None, Some("Browser capture could not start.".into()));
         }
     };
 

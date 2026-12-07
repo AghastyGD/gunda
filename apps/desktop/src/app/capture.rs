@@ -57,7 +57,7 @@ impl Desktop {
 
         if self.snapshot.captures.is_empty() {
             ui.label(
-                RichText::new("Nothing yet. Download a file or play a video in the browser.")
+                RichText::new("No captures yet")
                     .size(11.0)
                     .color(colors.muted),
             );
@@ -112,12 +112,6 @@ impl Desktop {
 
 /// Shows the two values the extension is paired with.
 fn pairing(ui: &mut egui::Ui, status: &CaptureStatus, colors: Palette) {
-    ui.label(
-        RichText::new("Paste these into the extension's options page.")
-            .size(11.0)
-            .color(colors.muted),
-    );
-
     field(ui, "Endpoint", &status.endpoint, colors);
     field(ui, "Token", &status.token, colors);
 
