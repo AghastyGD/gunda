@@ -1,16 +1,9 @@
-//! A real presentation, fetched and muxed, for evidence rather than for CI.
-//!
-//! These tests use the network and write into `target/mux-probe`, so they only
-//! run when they are asked for:
+//! Fetches and muxes a real presentation into `target/mux-probe`. Uses the
+//! network, so it runs only on request:
 //!
 //! ```text
 //! cargo test -p gunda-stream --test network_mux -- --ignored --nocapture
 //! ```
-//!
-//! What they establish is that a presentation an encoder actually produced, with
-//! its sound in a track of its own, is fetched, combined and published as one
-//! file. Whether that file plays, and what an independent reader makes of it, is
-//! checked outside this suite against the published file itself.
 
 use gunda_core::application::{
     DownloadExecutor, ExecutionInput, PreparedTransfer, StagedTransfer, TransferOutcome,
@@ -105,11 +98,7 @@ async fn a_real_presentation_with_separate_audio_is_muxed_into_one_file() {
 /// a rendition of its own.
 const TRANSPORT_PRESENTATION: &str = "https://devstreaming-cdn.apple.com/videos/streaming/examples/img_bipbop_adv_example_ts/master.m3u8";
 
-/// How many media segments of each track the transport-stream probe fetches.
-///
-/// The point is to demux and mux bytes a real encoder produced, not to download
-/// ten minutes of video; three segments are enough for sample tables, timing
-/// and codec configuration.
+// Enough for sample tables, timing and codec configuration.
 const TRANSPORT_SEGMENTS: usize = 3;
 
 /// Fetches one resource into memory.

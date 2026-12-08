@@ -1,9 +1,5 @@
 //! The tracks a fragmented MP4 declares before its first fragment.
-//!
-//! Players that fetch picture and sound apart load two such files, so a file
-//! that carries one kind of track is only half of what the user watched.
 
-/// Leading bytes read to find the movie box and segment index.
 pub const LAYOUT_BYTES: usize = 64 * 1024;
 
 /// What a fragmented MP4's initialization says about its tracks.
@@ -46,9 +42,8 @@ impl FragmentedTracks {
 
 /// Reads the tracks of a fragmented MP4 from its leading bytes.
 ///
-/// Returns `None` unless the bytes start with a file type box and hold a
-/// complete movie box that declares fragments. A plain MP4 keeps its samples
-/// in one file, so only a fragmented one can be half of a presentation.
+/// Returns `None` unless the bytes start with `ftyp` and hold a complete
+/// `moov` that declares fragments.
 #[must_use]
 pub fn fragmented_tracks(head: &[u8]) -> Option<FragmentedTracks> {
     let mut top = Boxes::new(head);

@@ -1,21 +1,7 @@
-//! The container the planned bytes actually are.
-//!
-//! A segmented engine concatenates the resources a manifest names. What comes
-//! out is not a file of the manifest's format: an `EXT-X-MAP` initialization
-//! segment followed by `.m4s` media segments is a fragmented MP4, and a plain
-//! `EXTINF` playlist of `.ts` segments is an MPEG-2 transport stream. Naming the
-//! output `.m3u8` after the playlist, or `.mp4` regardless of the bytes, would
-//! misdescribe the file.
-//!
-//! So the container is read from the leading bytes of the first resource. What
-//! this module never does is guess: a stream it cannot recognise is reported as
-//! unknown and keeps a neutral extension, rather than being labelled as a format
-//! that a player would then refuse.
+//! The container a download's bytes are, read from the first resource. An
+//! unrecognised stream keeps a neutral extension.
 
-/// Number of leading bytes inspected when recognising a container.
-///
-/// Enough for the ISO base media box header, the EBML header with its document
-/// type, and three transport-stream sync bytes 188 bytes apart.
+// Covers an EBML header and three transport-stream sync bytes 188 bytes apart.
 pub const SNIFF_BYTES: usize = 2048;
 
 /// A media container Gunda can recognise and name.
@@ -53,33 +39,20 @@ impl Container {
     }
 
     /// Whether this container is an ISO base media file.
-    ///
-    /// Fragmented MP4 tracks can be muxed into one file as they stand; a
-    /// transport stream cannot without being demuxed first.
     #[must_use]
     pub const fn is_iso_base_media(self) -> bool {
         matches!(self, Self::Mp4 | Self::M4a)
     }
 
     /// Whether the muxer can read this container as one track of an output.
-    ///
-    /// ISO base media is carried over as it stands. A transport stream and an
-    /// ADTS audio file are demuxed into samples first. Matroska and MPEG audio
-    /// would need a demuxer this crate does not have, so they are refused
-    /// rather than published without their other track.
     #[must_use]
     pub const fn can_be_muxed(self) -> bool {
         matches!(self, Self::Mp4 | Self::M4a | Self::Ts | Self::Aac)
     }
 }
 
-/// Combines what the leading bytes show with what the manifest declared.
-///
-/// The bytes win whenever they are recognisable: a manifest that calls its
-/// segments ISO base media while the origin serves transport-stream packets is
-/// describing them wrongly, and the file must be named after what it is. The
-/// declaration only fills in what the bytes cannot establish on their own, so a
-/// stream whose origin could not be read at all still gets the right extension.
+/// Combines what the leading bytes show with what the manifest declared. The
+/// bytes win when they are recognisable.
 #[must_use]
 pub fn detect(head: &[u8], hint: Option<Container>) -> Option<Container> {
     sniff(head, hint == Some(Container::M4a)).or(hint)
@@ -87,10 +60,8 @@ pub fn detect(head: &[u8], hint: Option<Container>) -> Option<Container> {
 
 /// Recognises the container from the leading bytes of a media resource.
 ///
-/// `audio_only` is what the manifest said about the track being downloaded: the
-/// ISO base media format is the same for a video and an audio presentation, so
-/// only the caller knows which tracks are coming. An explicit audio brand in the
-/// bytes overrides it, because that is evidence rather than a declaration.
+/// `audio_only` comes from the manifest; an audio brand or handler in the bytes
+/// overrides it.
 #[must_use]
 pub fn sniff(head: &[u8], audio_only: bool) -> Option<Container> {
     iso_base_media(head, audio_only)
@@ -100,17 +71,12 @@ pub fn sniff(head: &[u8], audio_only: bool) -> Option<Container> {
 }
 
 /// Reads an ISO base media file type box, as `ftyp` at offset four.
-///
-/// A fragmented presentation's initialization segment also carries the handler
-/// of every track it declares, which is the one place the bytes themselves say
-/// whether they are audio only.
 fn iso_base_media(head: &[u8], audio_only: bool) -> Option<Container> {
     if head.get(4..8)? != b"ftyp" {
         return None;
     }
 
-    // A track handler in the bytes is evidence; the brand and the manifest's own
-    // declaration are weaker, and only decide when no handler was found.
+    // A track handler outranks the brand, which outranks the manifest.
     match tracks_are_audio_only(head) {
         Some(true) => Some(Container::M4a),
         Some(false) => Some(Container::Mp4),
@@ -136,8 +102,7 @@ fn tracks_are_audio_only(head: &[u8]) -> Option<bool> {
             continue;
         }
 
-        // A handler box is at least this long, and this is not a general-purpose
-        // string search: the box size before the type has to look like one.
+        // The size before the type has to fit a handler box.
         let size = u32::from_be_bytes([
             head[index - 4],
             head[index - 3],
@@ -171,8 +136,7 @@ fn matroska(head: &[u8]) -> Option<Container> {
         return None;
     }
 
-    // The document type string is near the head of the header; scanning for it
-    // avoids implementing EBML variable-length integer reading for one value.
+    // The document type sits near the start; scanning avoids parsing EBML integers.
     let webm = head.windows(4).take(16).any(|window| window == b"webm");
 
     Some(if webm {
@@ -182,10 +146,7 @@ fn matroska(head: &[u8]) -> Option<Container> {
     })
 }
 
-/// Recognises a transport stream by its sync byte, 188 bytes apart.
-///
-/// One sync byte is weak evidence: `0x47` is a plausible first byte for other
-/// data too. Two more at the fixed interval are not.
+/// Recognises a transport stream by sync bytes 188 bytes apart.
 fn transport_stream(head: &[u8]) -> Option<Container> {
     if head.first() != Some(&0x47) {
         return None;
@@ -195,8 +156,7 @@ fn transport_stream(head: &[u8]) -> Option<Container> {
 
     for offset in [packet, packet * 2, packet * 3] {
         if head.len() <= offset {
-            // Fewer bytes than the interval we wanted to confirm: the first sync
-            // byte is all the evidence this resource can give.
+            // Too short to hold a second packet.
             return Some(Container::Ts);
         }
 
@@ -208,11 +168,8 @@ fn transport_stream(head: &[u8]) -> Option<Container> {
     Some(Container::Ts)
 }
 
-/// Recognises ADTS-framed AAC and MPEG audio from their frame headers.
-///
-/// A packed-audio segment can carry an ID3v2 tag in front of its frames, which
-/// says when the segment plays rather than what codec it holds. The tag is
-/// stepped over: `ID3` alone is evidence of a tag, never of MPEG audio.
+/// Recognises ADTS-framed AAC and MPEG audio from their frame headers, after
+/// any ID3v2 timing tag.
 fn mpeg_audio(head: &[u8]) -> Option<Container> {
     let audio = match id3v2_length(head) {
         Some(length) => head.get(length..)?,
@@ -239,10 +196,7 @@ fn mpeg_audio(head: &[u8]) -> Option<Container> {
 }
 
 /// The length of an ID3v2 tag at the start of the bytes, when one is there.
-///
-/// An ID3v2 header is ten bytes: the identifier, two version bytes, a flags
-/// byte and a size whose four bytes each carry seven bits. A footer, when the
-/// flags announce one, adds another ten bytes.
+/// Its size is four 7-bit bytes; a footer adds ten.
 pub(crate) fn id3v2_length(bytes: &[u8]) -> Option<usize> {
     if bytes.len() < 10 || &bytes[..3] != b"ID3" {
         return None;

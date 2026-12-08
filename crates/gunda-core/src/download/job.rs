@@ -7,7 +7,7 @@ use super::{
 
 /// Input used to create a persistent download job.
 ///
-/// It intentionally has no `DownloadId` because storage assigns the ID.
+/// It has no `DownloadId`; storage assigns one.
 #[derive(Clone, PartialEq, Eq)]
 pub struct NewDownload {
     request: RequestContext,

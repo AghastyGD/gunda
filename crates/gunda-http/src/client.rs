@@ -220,17 +220,10 @@ impl HttpClient {
         Ok(HttpRangeBody::new(HttpBody::new(response, metadata), range))
     }
 
-    /// Opens an explicit byte interval of a resource.
+    /// Opens exactly `first..=last` of a resource, as a manifest addresses it.
     ///
-    /// Unlike [`Self::open_range`], which resumes from an offset to the end of
-    /// a representation and requires a strong validator, this requests exactly
-    /// `first..=last` and needs no `If-Range`: the interval comes from the
-    /// resource's own manifest, so absolute positions are meaningful, and the
-    /// response is rejected unless the server returns precisely that interval.
-    ///
-    /// A server that ignores `Range` answers `200 OK` with the whole resource.
-    /// Accepting that would append an entire file where one segment was asked
-    /// for, so it is reported as an unexpected status instead.
+    /// No `If-Range` is sent. Any response other than that interval, including
+    /// `200 OK` with the whole resource, is an unexpected status.
     pub async fn open_byte_range(
         &self,
         request: &RequestContext,

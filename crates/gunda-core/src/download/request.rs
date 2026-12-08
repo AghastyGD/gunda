@@ -76,8 +76,7 @@ impl fmt::Debug for RequestHeader {
 
 /// Information required to reproduce a remote request.
 ///
-/// This type intentionally does not implement `Debug`, because URLs may contain
-/// signed query parameters or other sensitive information.
+/// It has no `Debug`: URLs may carry signed query parameters.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RequestContext {
     url: Url,

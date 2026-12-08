@@ -787,11 +787,6 @@ fn ensure_persistable(download: &NewDownload) -> Result<(), RepositoryError> {
         ));
     }
 
-    // A browser-origin download used to be refused here, on the grounds that it
-    // implies the browser's session. It does not: the capture channel carries a
-    // URL, a content type, and a page title, and never a cookie or a request
-    // header. A capture is therefore exactly as sensitive as any other job, and
-    // the page it came from is what makes it useful to keep.
     Ok(())
 }
 

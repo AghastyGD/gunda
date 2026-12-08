@@ -1,19 +1,5 @@
-//! The loopback listener the extension connects to.
-//!
-//! The listener owns the catalog. A connection never touches it directly: it
-//! submits a report over a channel and waits for the identifier, so the catalog
-//! is mutated in exactly one place and two connections cannot interleave.
-//!
-//! Order of business on a connection:
-//!
-//! 1. the WebSocket upgrade is completed;
-//! 2. the request path and origin are checked;
-//! 3. the greeting must arrive within [`GREETING_DEADLINE`] and carry the token;
-//! 4. only then are reports accepted.
-//!
-//! The upgrade is answered before the policy is applied, so a refused client
-//! sees a completed upgrade and then a closed connection. Nothing is reported,
-//! and nothing about the refusal is explained, before step 3 passes.
+//! The loopback listener the extension connects to. It alone changes the
+//! catalog; connections send it their reports.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -48,15 +34,11 @@ pub const DEFAULT_PATH: &str = "/capture";
 /// How long a client has to complete the handshake, or to greet.
 const GREETING_DEADLINE: Duration = Duration::from_secs(10);
 
-/// How many connections may be open at once. When full, the connection idle
-/// longest is closed to admit a new one, so sockets a browser leaks cannot lock
-/// the extension out.
+// When full, the connection idle longest is closed: a browser can leak sockets.
 const MAX_CONNECTIONS: usize = 8;
 
-/// How many reports may be waiting to be recorded.
 const SUBMISSION_CAPACITY: usize = 64;
 
-/// How many instructions may be waiting for the listener.
 const COMMAND_CAPACITY: usize = 16;
 
 const EXPIRY_INTERVAL: Duration = Duration::from_secs(10 * 60);
@@ -165,10 +147,7 @@ enum CaptureRequest {
     },
 }
 
-/// A snapshot of the capture catalog.
-///
-/// A snapshot is immutable and cheap to clone: the listener publishes a new one
-/// after every change, and a reader never holds a lock on the catalog.
+/// A snapshot of the capture catalog, published after every change.
 #[derive(Debug, Clone, Default)]
 pub struct CatalogView {
     candidates: Arc<[Candidate]>,
@@ -580,8 +559,7 @@ async fn converse(
             }
 
             if !token.matches(&offered) {
-                // Say nothing at all: a client without the token learns nothing
-                // from the refusal, not even that the listener exists.
+                // A client without the token is not told why it was refused.
                 return Err(CaptureError::Protocol("the pairing token did not match"));
             }
 
@@ -1016,10 +994,8 @@ async fn respond(
 
 /// Whether a connection's origin may report captures.
 ///
-/// A browser extension sends an extension origin; a page sends its own site
-/// origin. Rejecting site origins means a page cannot use the listener even if
-/// it somehow learned the token. A client that sends no origin at all is a
-/// native one -- the tests, or a script -- and is judged by the token alone.
+/// Pages send their site origin and are refused even with the token. A client
+/// without an origin is native and is judged by the token alone.
 fn origin_allowed(origin: Option<&str>) -> bool {
     match origin {
         Some(origin) => EXTENSION_SCHEMES

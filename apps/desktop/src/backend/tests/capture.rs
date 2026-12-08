@@ -1,9 +1,5 @@
-//! The capture channel as the desktop sees it.
-//!
-//! The channel itself is tested in `gunda-capture`. What matters here is the
-//! wiring: a resource the browser reports reaches the snapshot the interface
-//! renders, and the user turning it into a download produces a job attributed to
-//! the page it came from.
+//! Browser reports reach the desktop snapshot and become downloads attributed
+//! to their page.
 
 use super::*;
 
@@ -281,8 +277,7 @@ async fn a_chosen_quality_downloads_and_is_named_after_the_presentation() {
     let job = &completed.jobs[0];
     let written = job.output.as_ref().expect("the download is published");
 
-    // The output is the chosen track, named after the presentation rather than
-    // after the variant's own playlist.
+    // The output is the chosen track, named after the presentation.
     assert_eq!(written.file_name().unwrap(), "master.mp4");
     assert_eq!(std::fs::read(written).unwrap(), b"INITSEG0");
     assert!(completed.capture_tracks.is_none());
@@ -457,10 +452,7 @@ async fn a_segmented_download_pauses_and_resumes_from_its_checkpoint() {
     assert_eq!(std::fs::read(written).unwrap(), b"SEG0SEG1SEG2");
 }
 
-/// Serves several paths, as an origin carrying a presentation does.
-///
-/// The backend reads a manifest, then each variant's playlist, then the
-/// segments, so the fixture has to answer more than once.
+/// Serves several paths, any number of times.
 async fn serve_routes(routes: &[(&str, &str, &[u8])]) -> Url {
     let routes: Vec<(String, String, Vec<u8>)> = routes
         .iter()
@@ -565,11 +557,7 @@ async fn serve_delayed_routes(routes: &[(&str, &str, &[u8])], delayed: &str) -> 
     Url::parse(&format!("http://{address}/")).unwrap()
 }
 
-/// The browser half of the channel, as far as one report needs it.
-///
-/// `gunda-capture`'s own client is private to it, so this is the other half
-/// written again from the protocol: a browser sends masked frames and has to
-/// complete the upgrade first.
+/// A browser-side client for one report: upgrade, then masked frames.
 struct Extension {
     socket: tokio::net::TcpStream,
 }

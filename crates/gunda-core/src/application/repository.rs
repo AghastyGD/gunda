@@ -8,8 +8,7 @@ use crate::download::{DownloadId, DownloadJob, NewDownload};
 
 /// Storage operations required by the application layer.
 ///
-/// The trait uses return-position `impl Future` instead of `async fn` so that
-/// the returned future is explicitly required to be `Send`.
+/// Methods return `impl Future + Send` to require `Send` futures.
 pub trait DownloadRepository: Send + Sync {
     /// Persists a new download before it becomes eligible for execution.
     fn create(

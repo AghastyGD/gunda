@@ -329,12 +329,7 @@ struct Initialized {
     capture_problem: Option<String>,
 }
 
-/// The engines a download can be executed with.
-///
-/// A job is executed by exactly one of them: the plain HTTP engine fetches one
-/// representation, and the segmented engine reads a manifest and then its
-/// segments. Which one applies is a property of the resource, not of the user,
-/// so it is decided once, from the URL and from what capture already knew.
+/// The engine a download runs on, decided once from the resource.
 #[cfg(test)]
 struct Engines {
     http: HttpExecutor,
@@ -370,10 +365,8 @@ async fn initialize(directory: PathBuf) -> Result<Initialized, &'static str> {
     })
 }
 
-/// Starts the capture listener, preferring a port the browser already knows.
-///
-/// A failure here is not fatal: downloads and the rest of the application work
-/// without a browser, and the interface says what is missing.
+/// Starts the capture listener, preferring the port the extension last used.
+/// Downloads keep working when it cannot start.
 #[cfg(test)]
 async fn start_capture(directory: &Path) -> (Option<CaptureHandle>, Option<String>) {
     let token = match load_or_create_token(&token_path(directory)) {
@@ -597,9 +590,8 @@ async fn run(
                 Some(Ok(captured)) => {
                     let engine = captured.engine;
 
-                    // The stream engine re-reads the presentation and resolves
-                    // the selector, so the output keeps the presentation's name
-                    // rather than a variant playlist's name.
+                    // The stream engine resolves the selector, keeping the
+                    // presentation's name.
                     let (url, filename, selection) = match track {
                         Some(track) => (track.url, track.filename, track.selection),
                         None => (captured.url, None, None),
@@ -935,10 +927,7 @@ struct CapturedJob {
     engine: JobEngine,
 }
 
-/// Copies everything a job needs out of a captured candidate.
-///
-/// The copy is taken here because the catalog can evict a candidate while the
-/// command waits in the queue.
+/// Copies what a job needs out of a candidate, which the catalog can evict.
 #[cfg(test)]
 fn captured(
     capture: Option<&CaptureHandle>,
@@ -962,9 +951,8 @@ fn captured(
 
 /// Checks that a captured resource can be executed by the engine it needs.
 ///
-/// The segmented engine finds the manifest it needs from the URL. A capture
-/// whose URL does not name its format is refused here rather than handed to the
-/// plain HTTP engine, which would quietly save a playlist as a file.
+/// A stream whose URL does not name its format is refused: the HTTP engine
+/// would save the playlist itself.
 #[cfg(test)]
 fn capture_engine(candidate: &Candidate) -> Result<JobEngine, &'static str> {
     match candidate.kind() {
@@ -1013,10 +1001,7 @@ fn looks_segmented(url: &Url) -> bool {
     path.ends_with(".m3u8") || path.ends_with(".mpd")
 }
 
-/// Waits until the capture catalog changes.
-///
-/// With no capture channel there is nothing to wait for, so the future never
-/// completes and its branch in the command loop stays quiet.
+/// Waits until the capture catalog changes; never completes without capture.
 #[cfg(test)]
 async fn catalog_changed(capture: &mut Option<CaptureHandle>) -> Result<(), CaptureError> {
     match capture {
@@ -1025,11 +1010,7 @@ async fn catalog_changed(capture: &mut Option<CaptureHandle>) -> Result<(), Capt
     }
 }
 
-/// Describes the tracks a captured presentation offers.
-///
-/// A capture carries one URL, and a presentation reached that way usually
-/// carries several qualities and tracks. Reading them is a deliberate step
-/// because it costs requests, so it only happens when the user asks.
+/// Describes the tracks a captured presentation offers, on the user's request.
 #[cfg(test)]
 async fn inspect_capture(
     stream: &StreamExecutor,
@@ -1091,9 +1072,6 @@ fn kind_name(kind: TrackKind) -> &'static str {
 }
 
 /// What is known about a track's final size.
-///
-/// An estimate is marked as one: the total a download shows is measured, and
-/// the two must not be mistaken for each other.
 #[cfg(test)]
 fn size_hint(size: TrackSize) -> String {
     match size {

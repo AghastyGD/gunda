@@ -472,9 +472,7 @@ async fn inspection_describes_a_presentation_whose_qualities_share_one_rendition
     assert!(tracks[1].selection().is_some());
     assert_eq!(tracks[1].size(), TrackSize::Unknown);
 
-    // An audio-only rendition is separately addressable, so it stays a track of
-    // its own, and is still named after the presentation rather than after its
-    // own playlist.
+    // An audio-only rendition is its own track, named after the presentation.
     assert_eq!(tracks[2].label(), "English (en)");
     assert_eq!(tracks[2].group(), None);
     assert_eq!(tracks[2].kind(), TrackKind::Audio);
@@ -969,8 +967,7 @@ async fn a_presentation_that_keeps_its_sound_apart_is_fetched_and_muxed() {
         .await
         .expect("prepare must succeed");
 
-    // Both tracks are measured, and the download is named after the
-    // presentation rather than after either track's playlist.
+    // Both tracks are measured, and the download is named after the presentation.
     assert_eq!(prepared.total_bytes(), Some(measured));
     assert_eq!(
         prepared.planned_destination().final_path(),
@@ -1071,10 +1068,8 @@ async fn a_picture_file_and_its_sound_file_are_fetched_whole_and_muxed() {
     assert!(position_of(&bytes, b"soun").is_some());
 }
 
-// The fixtures below are a transport-stream presentation, which is what HLS
-// serves when a playlist carries no `EXT-X-MAP`. The muxer has to demux both
-// tracks before it can write a file, so these fixtures build real packets and
-// real elementary streams rather than placeholders.
+// Transport-stream fixtures, as HLS serves without `EXT-X-MAP`. The muxer
+// demuxes them, so they hold real packets and elementary streams.
 
 /// A master playlist whose video and audio are both transport streams.
 const TS_SPLIT_MASTER: &str = "#EXTM3U\n\

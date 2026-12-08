@@ -1,22 +1,5 @@
-//! Reading H.264 and AAC samples out of an MPEG-2 transport stream.
-//!
-//! HLS delivers a presentation either as fragmented MP4 (`EXT-X-MAP` followed
-//! by `.m4s`) or as a transport stream (`.ts`). The transport stream is the more
-//! common form, and it is not a sequence of files that concatenate into a
-//! playable one: every 188-byte packet carries a share of one elementary stream,
-//! and the sample boundaries are implicit in the codec's own byte stream. There
-//! is no sample table anywhere to carry over.
-//!
-//! This module turns such a stream back into one elementary track: the sample
-//! bytes written back to back into a new file, plus the timing, codec
-//! configuration and picture size an ISO base media writer needs. Only H.264
-//! video and ADTS-framed AAC audio are supported. Anything else is refused
-//! rather than guessed at: a wrong sample table produces a file that opens and
-//! plays the wrong thing.
-//!
-//! What this does not do is validate the media. The samples are copied exactly
-//! as the transport stream carried them, and only the framing around them is
-//! rewritten.
+//! Reads H.264 and AAC samples out of an MPEG-2 transport stream into one
+//! elementary track. Samples are copied as carried; other codecs are refused.
 
 use std::fs::File;
 use std::io::{BufReader, ErrorKind, Read, Write};
@@ -25,10 +8,8 @@ use std::path::Path;
 use crate::container::id3v2_length;
 use crate::mux::MuxError;
 
-/// One transport-stream packet, sync byte included.
 const PACKET: usize = 188;
 
-/// The byte every packet starts with.
 const SYNC: u8 = 0x47;
 
 /// A program table larger than this is not a program table.
@@ -38,20 +19,12 @@ const MAX_SECTION: usize = 4 * 1024;
 /// of a NAL unit or an ADTS frame.
 const MAX_PENDING: usize = 8 * 1024 * 1024;
 
-/// The clock transport-stream timestamps are expressed in.
 const VIDEO_TIMESCALE: u32 = 90_000;
 
-/// Duration assumed for a video sample whose neighbours cannot tell.
-///
-/// One frame at 30 frames per second, in 90 kHz ticks. Only a track holding a
-/// single sample ever uses it.
+// One frame at 30 fps, for a track of a single sample.
 const DEFAULT_FRAME_DURATION: u32 = VIDEO_TIMESCALE / 30;
 
-/// The longest duration one video sample may claim.
-///
-/// Timestamps restart across a discontinuity, and a jump in the stream must not
-/// turn into a sample that waits minutes before the next one. One second is
-/// longer than any real frame interval in the streams this reads.
+// Timestamps restart across a discontinuity; a jump must not become a long frame.
 const MAX_FRAME_DURATION: u32 = VIDEO_TIMESCALE;
 
 /// Samples per AAC frame, which is what one ADTS frame holds.
@@ -103,12 +76,8 @@ pub(crate) struct ElementaryTrack {
     pub(crate) duration: u64,
 }
 
-/// Reads the one track a transport stream carries into an elementary file.
-///
-/// `output` is created or truncated: it receives the sample bytes in order, so
-/// every sample offset is contiguous. A stream carrying both a picture and a
-/// sound is refused rather than silently reduced to one of them; the caller
-/// decides which track a file is supposed to hold.
+/// Reads the one track a transport stream carries into `output`, which is
+/// truncated first. A stream with both picture and sound is refused.
 pub(crate) fn demux(source: &Path, output: &Path) -> Result<ElementaryTrack, MuxError> {
     let file = File::open(source).map_err(MuxError::Io)?;
     let mut reader = BufReader::with_capacity(PACKET * 32, file);
@@ -144,10 +113,7 @@ pub(crate) fn demux(source: &Path, output: &Path) -> Result<ElementaryTrack, Mux
     demuxer.finish()
 }
 
-/// Reads a file that is already ADTS-framed AAC into an elementary file.
-///
-/// A packed-audio rendition of HLS can be served this way, without the
-/// transport stream around it.
+/// Reads a packed-audio (ADTS-framed AAC) file into an elementary file.
 pub(crate) fn demux_adts(source: &Path, output: &Path) -> Result<ElementaryTrack, MuxError> {
     let mut input = File::open(source).map_err(MuxError::Io)?;
     let mut out = File::create(output).map_err(MuxError::Io)?;
@@ -240,8 +206,7 @@ impl<'a> Demuxer<'a> {
             ));
         }
 
-        // A packet the transport flagged as damaged carries no trustworthy
-        // payload; skipping it is what a player does too.
+        // Players skip packets flagged with a transport error.
         if packet[1] & 0x80 != 0 {
             return Ok(());
         }
@@ -343,9 +308,8 @@ impl<'a> Demuxer<'a> {
 
     /// Remembers one elementary stream the program map declared.
     ///
-    /// A track is created only when the stream actually carries something: a
-    /// program map frequently lists a track whose packets never arrive, and an
-    /// empty track is not evidence that the file holds two presentations.
+    /// Program maps often list streams whose packets never arrive, so a track
+    /// is created only once it carries data.
     fn declare(&mut self, stream_type: u8, pid: u16) {
         match stream_type {
             0x1B if self.video_pid.is_none() => self.video_pid = Some(pid),
@@ -801,9 +765,7 @@ impl AudioTrack {
         self.pending.extend_from_slice(payload);
 
         loop {
-            // A packed-audio segment can open with an ID3 tag that carries its
-            // timing. The tag is not audio, so it is stepped over whole rather
-            // than mistaken for a frame or searched for a sync word.
+            // A packed-audio segment can open with an ID3 timing tag.
             if self.pending.starts_with(b"ID3") {
                 if self.pending.len() < 10 {
                     break;
@@ -826,8 +788,7 @@ impl AudioTrack {
             }
 
             if self.pending[0] != 0xFF || (self.pending[1] & 0xF6) != 0xF0 {
-                // Not on a frame boundary: step to the next possible sync word
-                // instead of failing, because a packet may start mid-frame.
+                // A packet may start mid-frame.
                 let Some(next) = find_adts_sync(&self.pending, 1) else {
                     self.pending.clear();
                     break;
@@ -1641,8 +1602,7 @@ mod tests {
         stream.extend(packet(0, true, &section_payload(&pat(0x1000))));
         stream.extend(packet(0x1000, true, &section_payload(&pmt(0x0100, 0x0101))));
 
-        // A packed-audio segment carries a tag before its frames; a download
-        // that concatenates segments therefore holds one between them too.
+        // Concatenated packed-audio segments carry a tag between their frames.
         let frames = [id3(16), adts_frame(0x11, 4), id3(16), adts_frame(0x22, 4)].concat();
 
         stream.extend(packet(0x0101, true, &pes(&frames, 0, None)));

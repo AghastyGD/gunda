@@ -96,7 +96,7 @@ struct Engines {
     probe: Arc<HttpClient>,
 }
 
-/// A capture that carries only picture and the capture with its sound.
+/// A picture-only capture and its sound.
 struct TrackPair {
     video: Candidate,
     audio: Candidate,

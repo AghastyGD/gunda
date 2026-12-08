@@ -1,8 +1,4 @@
-//! Turning a parsed manifest into an ordered download plan.
-//!
-//! A plan is the sequence of resources that must be fetched and concatenated,
-//! in order, to produce one output file: initialization segments interleaved
-//! with media segments, exactly as a player would consume them.
+//! Turns a parsed manifest into the ordered resources of one download.
 
 use gunda_core::download::{ExecutionSelection, ResourceKind};
 use url::Url;
@@ -50,10 +46,6 @@ impl StreamResource {
     }
 
     /// Records which track of a presentation this resource carries.
-    ///
-    /// A presentation that splits video from audio is planned as one ordered
-    /// list of resources, and the track is what tells the executor's muxer
-    /// which file each resource belongs in.
     #[must_use]
     pub const fn with_track(mut self, track: u8) -> Self {
         self.track = track;
@@ -87,11 +79,6 @@ impl StreamResource {
 
     /// Returns the inclusive byte interval this resource covers, if it is one
     /// interval of a larger resource.
-    ///
-    /// An `EXT-X-BYTERANGE` without an offset continues after the previous
-    /// sub-range, which the playlist parser resolves while reading the
-    /// playlist; an offset that is absent here therefore means the start of the
-    /// resource.
     #[must_use]
     pub const fn byte_interval(&self) -> Option<(u64, u64)> {
         match self.byte_range {
@@ -149,12 +136,7 @@ impl TrackPlan {
         })
     }
 
-    /// Records the container the format itself implies.
-    ///
-    /// DASH media segments, and HLS segments that need an initialization
-    /// segment, are ISO base media by construction; an HLS playlist without one
-    /// carries transport-stream packets. Bytes read from the origin refine this
-    /// and win when the two disagree.
+    /// Records the container the format implies. Bytes from the origin win.
     #[must_use]
     pub fn with_container_hint(mut self, hint: Container) -> Self {
         self.container_hint = Some(hint);
@@ -206,9 +188,6 @@ impl TrackPlan {
     }
 
     /// Returns the total byte length when every resource declares one.
-    ///
-    /// Segment sizes are normally unknown until they are fetched, so callers
-    /// must treat `None` as "indeterminate", not as "empty".
     #[must_use]
     pub fn known_total_bytes(&self) -> Option<u64> {
         self.resources
@@ -228,11 +207,7 @@ impl TrackPlan {
         })
     }
 
-    /// How many tracks of the presentation the plan carries.
-    ///
-    /// One means the media is already whole and can be published as fetched.
-    /// More than one means the tracks have to be muxed into a single file
-    /// before it can be published at all.
+    /// How many tracks of the presentation the plan carries; more than one is muxed.
     #[must_use]
     pub fn track_count(&self) -> usize {
         self.resources
@@ -259,11 +234,7 @@ impl TrackPlan {
         self
     }
 
-    /// A presentation that keeps its audio in a track of its own can only
-    /// become one file by being muxed. ISO base media tracks are carried over
-    /// as they stand; a transport stream or an ADTS audio file is demuxed
-    /// first. Anything else is refused rather than published without its
-    /// sound.
+    /// Fails when the muxer cannot read either track's container.
     pub fn with_audio(mut self, audio: Self) -> Result<Self, ManifestError> {
         let muxable = |container: Option<Container>| container.is_some_and(Container::can_be_muxed);
 
@@ -315,13 +286,8 @@ pub enum HlsOutcome {
     Ready(TrackPlan),
 }
 
-/// Bandwidth is the only ordering signal a master playlist always provides, but
-/// it is not the only one that matters when the sound lives in a rendition of
-/// its own: the same picture is often offered with stereo AAC and with surround
-/// Dolby, and the larger audio track gives its variant the higher bandwidth.
-/// Only the AAC rendition can be combined into a single file today, so when a
-/// master names more than one audio group the best variant that declares AAC
-/// wins. Otherwise, or when no variant declares AAC, bandwidth decides.
+/// Picks the highest-bandwidth variant, preferring one with AAC audio when the
+/// master offers several audio groups: only AAC renditions can be muxed.
 fn select_variant(master: &hls::MasterPlaylist) -> Option<&hls::Variant> {
     let mut groups: Vec<&str> = master
         .variants()
@@ -379,9 +345,7 @@ pub fn plan_hls_selected(
 
             let url = resolve(base, variant.uri(), None)?.url;
 
-            // A variant that names an audio group whose renditions have URIs of
-            // their own carries no audio itself, so the rendition is part of
-            // the download rather than something to leave behind.
+            // A variant whose audio group has rendition URIs carries no audio itself.
             let audio = match selected_audio_rendition(master, variant, selection)?
                 .and_then(hls::Rendition::uri)
             {
@@ -459,8 +423,7 @@ fn plan_media_playlist(
         return Err(UnsupportedFeature::EncryptedSegments.into());
     }
 
-    // A playlist without `EXT-X-ENDLIST` is still growing; capturing it now
-    // would silently publish a truncated file.
+    // A playlist without `EXT-X-ENDLIST` is live and still growing.
     if !playlist.is_ended() {
         return Err(UnsupportedFeature::IncompletePresentation.into());
     }
@@ -493,9 +456,7 @@ fn plan_media_playlist(
         );
     }
 
-    // `EXT-X-MAP` exists to carry an ISO base media initialization segment, so
-    // a playlist that uses one is fragmented MP4; one that does not is a
-    // transport stream, or packed audio that the bytes themselves identify.
+    // `EXT-X-MAP` means fragmented MP4; otherwise transport stream or packed audio.
     let hint = if playlist
         .segments()
         .iter()
@@ -541,9 +502,7 @@ struct PlannedSet {
     duration_millis: Option<u64>,
 }
 
-/// A presentation that splits video from audio is planned as both tracks. They
-/// cannot be concatenated into one file, so they are fetched side by side and
-/// muxed; leaving the audio out would publish a silently silent video.
+/// A presentation that splits video from audio is planned as both tracks.
 pub fn plan_dash(base: &Url, mpd: &Mpd) -> Result<TrackPlan, ManifestError> {
     plan_dash_selected(base, mpd, None)
 }
@@ -809,8 +768,7 @@ fn plan_set(
 
             resources
         }
-        // Enumerating a `SegmentBase` requires reading the segment index, which
-        // is a separate mechanism this engine does not implement.
+        // `SegmentBase` needs the segment index read first.
         RepresentationAddressing::Base(_) => {
             return Err(UnsupportedFeature::SegmentIndex.into());
         }
@@ -918,10 +876,7 @@ fn segment_count(
 }
 
 /// Expands a DASH template such as `$RepresentationID$/seg-$Number%05d$.m4s`.
-///
-/// An identifier that is recognized but has no value, or that is not
-/// recognized at all, is an error: fetching a URL with an unsubstituted `$`
-/// would silently download the wrong resource.
+/// An identifier without a value is an error.
 pub fn substitute_template(
     template: &str,
     representation_id: Option<&str>,
@@ -1022,8 +977,7 @@ fn resolve(
 ) -> Result<StreamResource, ManifestError> {
     let url = base.join(uri).map_err(|_| ManifestError::Malformed)?;
 
-    // Only fetchable schemes are accepted, so a manifest cannot steer the
-    // engine at a local file or a custom protocol handler.
+    // A manifest must not point the engine at a local file or custom scheme.
     if !matches!(url.scheme(), "http" | "https") {
         return Err(ManifestError::Malformed);
     }
@@ -1551,8 +1505,7 @@ mod tests {
             ]
         );
 
-        // The sound is never left behind, and never merged into the picture's
-        // resources, which a muxer could not then tell apart.
+        // The sound is planned as its own track.
         assert_eq!(plan.resource_count(), 4);
     }
 

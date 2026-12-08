@@ -11,8 +11,7 @@ pub(super) fn semibold() -> egui::FontFamily {
     egui::FontFamily::Name(SEMIBOLD.into())
 }
 
-/// Use the platform's UI faces so the window reads like a native tool instead
-/// of a web page. Missing files simply fall back to egui's bundled fonts.
+/// Uses the platform's UI faces, falling back to egui's bundled fonts.
 pub(super) fn install(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
 

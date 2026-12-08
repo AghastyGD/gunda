@@ -1,9 +1,5 @@
-//! What the browser reported, and the bounded list of what was kept.
-//!
-//! A report is validated before it becomes a candidate. Validation is the only
-//! place that decides what Gunda is willing to fetch, so it is deliberately
-//! strict: a bad URL or a single stream segment is refused with a typed reason
-//! instead of being handed to the download engine to fail later.
+//! What the browser reported, and the bounded list of what was kept. Validation
+//! here is the only place that decides what Gunda will fetch.
 
 use std::cmp::Reverse;
 use std::collections::HashSet;
@@ -16,7 +12,6 @@ use url::Url;
 use crate::extractor::{ExtractedPresentation, MAX_VARIANTS, MediaVariant, SavedVariant};
 use crate::protocol::{CapturedHeader, Refusal};
 
-/// How many candidates are kept before the oldest is evicted.
 pub const DEFAULT_CAPACITY: usize = 256;
 
 /// How long a candidate stays after it was last reported.
@@ -29,13 +24,10 @@ const MAX_MEDIA_KEY_BYTES: usize = 128;
 // Query fields players use to fetch one piece of a file at a time.
 const RANGE_FIELDS: [&str; 4] = ["bytestart", "byteend", "bytes", "range"];
 
-/// Largest page title kept, in characters.
 const MAX_TITLE_CHARS: usize = 200;
 
-/// Largest content type kept, in bytes.
 const MAX_CONTENT_TYPE_BYTES: usize = 128;
 
-/// Largest suggested filename kept, in characters.
 const MAX_FILENAME_CHARS: usize = 200;
 
 // Referer is a URL and can carry a token, so it counts as sensitive.
@@ -72,10 +64,6 @@ pub struct Report {
 
 impl Report {
     /// Validates a raw report from the extension.
-    ///
-    /// # Errors
-    ///
-    /// Returns the reason the report cannot become a candidate.
     pub fn new(
         url: &str,
         content_type: Option<&str>,
@@ -158,11 +146,7 @@ impl Report {
         self
     }
 
-    /// Keeps a complete response's declared length as a display hint.
-    ///
-    /// Manifests and partial responses carry no complete size, and the caller
-    /// is responsible for only reporting a length from a whole-file response.
-    /// A report of one piece keeps none: its length is the piece's.
+    /// Keeps a whole file's declared length. A piece's length is dropped.
     #[must_use]
     pub fn with_size_bytes(mut self, size_bytes: Option<u64>) -> Self {
         self.size_bytes = size_bytes.filter(|bytes| *bytes > 0 && !self.piece);
@@ -238,7 +222,6 @@ pub struct SavedCandidate {
 }
 
 impl Candidate {
-    /// The candidate's identifier, unique within one catalog.
     #[must_use]
     pub const fn id(&self) -> CandidateId {
         self.id
@@ -298,10 +281,7 @@ impl Candidate {
         &self.headers
     }
 
-    /// The final path segment of the resource URL, still percent-encoded.
-    ///
-    /// This is for display only. The download engine derives the destination
-    /// file name, and it decodes and sanitises it in one place.
+    /// The final path segment of the resource URL, still percent-encoded, for display.
     #[must_use]
     pub fn path_segment(&self) -> Option<&str> {
         self.url.path_segments()?.next_back()
@@ -403,12 +383,7 @@ pub struct Recorded {
     pub duplicate: bool,
 }
 
-/// The candidates seen so far, newest first.
-///
-/// The list is bounded: once it is full the oldest entry is evicted, so a long
-/// browsing session can never grow it without limit and the most recent
-/// discovery is never the one that gets lost. A candidate that produced a
-/// download is unaffected by eviction; the job manager owns it from then on.
+/// The candidates seen so far, newest first. When full, the oldest is evicted.
 #[derive(Debug)]
 pub struct Catalog {
     candidates: Vec<Candidate>,
@@ -417,7 +392,6 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    /// Creates a catalog that keeps at most `capacity` candidates.
     #[must_use]
     pub fn new(capacity: usize) -> Self {
         Self {
@@ -427,11 +401,7 @@ impl Catalog {
         }
     }
 
-    /// Records a validated report.
-    ///
-    /// A report for a URL that is already known does not create a second
-    /// candidate: it updates that candidate's content type, last-seen time, and
-    /// report count.
+    /// Records a validated report, updating the candidate when its URL is known.
     pub fn record(&mut self, report: Report) -> Recorded {
         let now = SystemTime::now();
 
@@ -443,8 +413,7 @@ impl Catalog {
             existing.last_seen = now;
             existing.seen = existing.seen.saturating_add(1);
 
-            // A later report of the same URL often knows more than the first
-            // one (a media request carries a type; a prediction may not).
+            // A media request carries a type that a predicted URL may lack.
             if report.content_type.is_some() {
                 existing.content_type = report.content_type;
             }
@@ -460,8 +429,7 @@ impl Catalog {
             if !report.headers.is_empty() {
                 existing.headers = report.headers;
             }
-            // Only extraction names the post, and it also knows the post's
-            // title where a network report only has the tab's.
+            // Only extraction names the post, and its title beats the tab's.
             if report.media_key.is_some() {
                 existing.media_key = report.media_key;
                 if report.page_title.is_some() {
@@ -638,9 +606,7 @@ enum Classification {
 
 /// Classifies a reported resource by its content type, then by its path.
 ///
-/// A resource that is not a stream manifest or segment is a complete file. The
-/// extension only reports resources the user asked to download, so the content
-/// type does not have to be media.
+/// Anything that is not a manifest or a segment is a file, media type or not.
 fn classify(url: &Url, content_type: Option<&str>) -> Classification {
     if reddit_rendition(url) {
         return Classification::Segment;
@@ -660,9 +626,7 @@ fn classify(url: &Url, content_type: Option<&str>) -> Classification {
             | "audio/mpegurl"
             | "audio/x-mpegurl" => return Classification::Downloadable(ResourceKind::Hls),
             "application/dash+xml" => return Classification::Downloadable(ResourceKind::Dash),
-            // A transport stream is what an HLS segment is served as. The
-            // manifest is the resource worth downloading, and reporting every
-            // segment would bury it.
+            // HLS segments are served as transport streams.
             "video/mp2t" => return Classification::Segment,
             _ => {}
         }
@@ -681,9 +645,6 @@ fn classify(url: &Url, content_type: Option<&str>) -> Classification {
 }
 
 /// The whole file a piece was fetched from, when the URL names a piece.
-///
-/// Players address pieces with query fields such as `bytestart` and `bytes`;
-/// without them the same URL serves the whole file.
 fn whole_resource(url: &Url) -> Option<Url> {
     let query = url.query()?;
     let ranged = |field: &&str| {
@@ -718,7 +679,6 @@ fn reddit_rendition(url: &Url) -> bool {
     !name.starts_with("HLSPlaylist") && !name.starts_with("DASHPlaylist")
 }
 
-/// The lowercase extension of a URL's final path segment.
 fn extension(url: &Url) -> Option<String> {
     let segment = url.path_segments()?.next_back()?;
     let (_, extension) = segment.rsplit_once('.')?;

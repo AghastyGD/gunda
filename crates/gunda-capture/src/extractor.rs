@@ -1,8 +1,5 @@
-//! Bounded extraction of media presentations from captured page JSON.
-//!
-//! Site adapters only recognise the shape a site uses to describe media. URL
-//! validation, variant limits, ordering, and candidate creation stay in the
-//! daemon so browser-side code cannot inject unvalidated downloads.
+//! Bounded extraction of media presentations from captured page JSON. URLs
+//! found here are validated by the daemon like any other report.
 
 use std::collections::BTreeMap;
 use std::rc::Rc;
@@ -13,25 +10,18 @@ use url::Url;
 
 use crate::protocol::Refusal;
 
-/// Largest source value depth inspected by one extraction.
 const MAX_DEPTH: usize = 32;
 
-/// Largest source value count inspected by one extraction.
 const MAX_NODES: usize = 200_000;
 
-/// Largest number of presentations returned by one source.
 const MAX_PRESENTATIONS: usize = 16;
 
-/// Largest number of progressive variants retained for one presentation.
 pub(crate) const MAX_VARIANTS: usize = 24;
 
-/// Largest media URL accepted from a source.
 const MAX_URL_BYTES: usize = 8 * 1024;
 
-/// Largest title retained for one presentation.
 const MAX_TITLE_CHARS: usize = 200;
 
-/// Largest site media identifier retained for one presentation.
 const MAX_MEDIA_ID_BYTES: usize = 64;
 
 const MAX_SAVED_TEXT_BYTES: usize = 256;
@@ -190,10 +180,6 @@ impl ExtractedPresentation {
 }
 
 /// Extracts supported presentations from one bounded JSON response.
-///
-/// # Errors
-///
-/// Returns [`Refusal::UnsupportedMedia`] when the document contains no media.
 pub fn extract(
     page_url: &Url,
     source_url: &Url,
@@ -419,9 +405,7 @@ impl<'a> Collector<'a> {
     }
 
     /// Reads a post's `reddit_video`, whose playlists carry the only audio.
-    ///
-    /// The video is read from the post so a preview clip under the same post
-    /// cannot stand in for it, and its `fallback_url` is a silent file.
+    /// Its `fallback_url` is silent, and preview clips are skipped.
     fn consider_reddit(&mut self, object: &Map<String, Value>) {
         if !reddit_post(object) {
             return;
@@ -646,8 +630,7 @@ impl<'a> Collector<'a> {
         );
         let mut presentations = self.presentations;
 
-        // Loose media URLs from different posts must not become qualities of
-        // one presentation, so social sites group them by post or keep them apart.
+        // Loose media URLs from different posts are not qualities of one video.
         if presentations.is_empty() {
             for (context, variant) in self.fallback_variants {
                 let key = match (&context.media_key, social) {

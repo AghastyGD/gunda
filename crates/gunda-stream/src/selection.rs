@@ -1,9 +1,5 @@
-//! Compact, URL-free selectors for one track of a presentation.
-//!
-//! The selector is persisted with the job, so it must stay small and must not
-//! carry signed playlist URLs. A manifest is read again when the job executes;
-//! the selector only names which variant or representation to use and records
-//! enough declared metadata to detect that the presentation changed.
+//! Selectors for one track of a presentation, stored with the job. They carry
+//! no URLs, only enough metadata to notice the presentation changed.
 
 use gunda_core::download::ExecutionSelection;
 
