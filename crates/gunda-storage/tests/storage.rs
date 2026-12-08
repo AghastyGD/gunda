@@ -198,3 +198,47 @@ async fn execution_selection_survives_storage_and_restart() {
 
     assert_eq!(loaded.request().selection(), Some(&selection));
 }
+
+#[tokio::test]
+async fn a_companion_track_survives_storage_and_restart() {
+    let directory = tempdir().expect("temporary directory must exist");
+    let db_path = directory.path().join("gunda.sqlite3");
+    let repository = SqliteDownloadRepository::open(&db_path)
+        .await
+        .expect("repository must open");
+    let companion = Url::parse("https://cdn.example.com/audio.mp4?sig=abc").expect("valid URL");
+    let request = RequestContext::new(
+        Url::parse("https://cdn.example.com/video.mp4?sig=abc").expect("test URL must be valid"),
+        Vec::new(),
+    )
+    .with_companion(companion.clone());
+    let job = repository
+        .create(
+            NewDownload::new(
+                request,
+                DownloadDestination::new(
+                    directory.path().to_path_buf(),
+                    None,
+                    FileConflictPolicy::Rename,
+                ),
+                DownloadOrigin::Desktop,
+            ),
+            OffsetDateTime::UNIX_EPOCH,
+        )
+        .await
+        .expect("job must be created");
+    repository.close().await;
+
+    let repository = SqliteDownloadRepository::open(&db_path)
+        .await
+        .expect("repository must reopen");
+    let jobs = repository.list().await.expect("downloads must list");
+    let loaded = repository
+        .find_by_id(job.id())
+        .await
+        .expect("download lookup must succeed")
+        .expect("download must exist");
+
+    assert_eq!(loaded.request().companion(), Some(&companion));
+    assert_eq!(jobs[0].request().companion(), Some(&companion));
+}

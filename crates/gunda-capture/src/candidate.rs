@@ -26,6 +26,9 @@ const MAX_SAVED_RECORD_BYTES: usize = 256 * 1024;
 
 const MAX_MEDIA_KEY_BYTES: usize = 128;
 
+// Query fields players use to fetch one piece of a file at a time.
+const RANGE_FIELDS: [&str; 4] = ["bytestart", "byteend", "bytes", "range"];
+
 /// Largest page title kept, in characters.
 const MAX_TITLE_CHARS: usize = 200;
 
@@ -64,6 +67,7 @@ pub struct Report {
     variants: Vec<MediaVariant>,
     media_key: Option<String>,
     headers: Vec<RequestHeader>,
+    piece: bool,
 }
 
 impl Report {
@@ -83,6 +87,10 @@ impl Report {
         if !matches!(url.scheme(), "http" | "https") {
             return Err(Refusal::UnsupportedUrl);
         }
+        let (url, piece) = match whole_resource(&url) {
+            Some(whole) => (whole, true),
+            None => (url, false),
+        };
 
         let page_url = Url::parse(page_url).map_err(|_| Refusal::UnsupportedUrl)?;
 
@@ -111,6 +119,7 @@ impl Report {
             variants: Vec::new(),
             media_key: None,
             headers: Vec::new(),
+            piece,
         })
     }
 
@@ -153,9 +162,10 @@ impl Report {
     ///
     /// Manifests and partial responses carry no complete size, and the caller
     /// is responsible for only reporting a length from a whole-file response.
+    /// A report of one piece keeps none: its length is the piece's.
     #[must_use]
     pub fn with_size_bytes(mut self, size_bytes: Option<u64>) -> Self {
-        self.size_bytes = size_bytes.filter(|bytes| *bytes > 0);
+        self.size_bytes = size_bytes.filter(|bytes| *bytes > 0 && !self.piece);
         self
     }
 
@@ -632,7 +642,7 @@ enum Classification {
 /// extension only reports resources the user asked to download, so the content
 /// type does not have to be media.
 fn classify(url: &Url, content_type: Option<&str>) -> Classification {
-    if range_query(url) || reddit_rendition(url) {
+    if reddit_rendition(url) {
         return Classification::Segment;
     }
 
@@ -670,13 +680,28 @@ fn classify(url: &Url, content_type: Option<&str>) -> Classification {
     }
 }
 
-fn range_query(url: &Url) -> bool {
-    url.query_pairs().any(|(name, _)| {
-        matches!(
-            name.to_ascii_lowercase().as_str(),
-            "bytestart" | "byteend" | "range"
-        )
-    })
+/// The whole file a piece was fetched from, when the URL names a piece.
+///
+/// Players address pieces with query fields such as `bytestart` and `bytes`;
+/// without them the same URL serves the whole file.
+fn whole_resource(url: &Url) -> Option<Url> {
+    let query = url.query()?;
+    let ranged = |field: &&str| {
+        let name = field.split_once('=').map_or(*field, |(name, _)| name);
+        RANGE_FIELDS
+            .iter()
+            .any(|range| name.eq_ignore_ascii_case(range))
+    };
+    if !query.split('&').any(|field| ranged(&field)) {
+        return None;
+    }
+
+    // The other fields keep their exact bytes, since a signature covers them.
+    let kept: Vec<&str> = query.split('&').filter(|field| !ranged(field)).collect();
+    let mut whole = url.clone();
+    whole.set_query((!kept.is_empty()).then(|| kept.join("&")).as_deref());
+
+    Some(whole)
 }
 
 /// Reddit serves video and audio as separate files next to the playlists that
@@ -881,16 +906,84 @@ mod tests {
             .expect_err("segments are not captured"),
             Refusal::SegmentStream
         );
+    }
+
+    #[test]
+    fn a_piece_of_a_file_is_reported_as_the_whole_file() {
+        let threads = Report::new(
+            "https://cdn.example.com/o1/v/clip.mp4?_nc_cat=103&oh=sig&bytestart=890&byteend=282333",
+            Some("video/mp4"),
+            "https://www.threads.com/@someone/post/abc",
+            None,
+        )
+        .expect("a piece is captured")
+        .with_size_bytes(Some(281_444));
         assert_eq!(
+            threads.url.as_str(),
+            "https://cdn.example.com/o1/v/clip.mp4?_nc_cat=103&oh=sig"
+        );
+        assert_eq!(threads.kind, ResourceKind::File);
+        assert_eq!(
+            threads.size_bytes, None,
+            "a piece's length is not the file's"
+        );
+
+        let ok = Report::new(
+            "https://vd556.example.net/?expires=1&type=3&sig=abc&id=47&bytes=0-6073",
+            Some("video/mp4"),
+            "https://ok.ru/video/5841377561144",
+            None,
+        )
+        .expect("a piece is captured");
+        assert_eq!(
+            ok.url.as_str(),
+            "https://vd556.example.net/?expires=1&type=3&sig=abc&id=47"
+        );
+
+        let encoded = Report::new(
+            "https://cdn.example.com/a.mp4?oe=6B1D&_nc_oc=Adk%2Bx%20y&bytes=0-9&efg=e+f",
+            None,
+            "https://example.com/watch",
+            None,
+        )
+        .expect("a piece is captured");
+        assert_eq!(
+            encoded.url.as_str(),
+            "https://cdn.example.com/a.mp4?oe=6B1D&_nc_oc=Adk%2Bx%20y&efg=e+f"
+        );
+
+        let bare = Report::new(
+            "https://cdn.example.com/a.mp4?range=0-99",
+            None,
+            "https://example.com/watch",
+            None,
+        )
+        .expect("a piece is captured");
+        assert_eq!(bare.url.as_str(), "https://cdn.example.com/a.mp4");
+    }
+
+    #[test]
+    fn pieces_of_one_file_are_one_candidate() {
+        let mut catalog = Catalog::new(DEFAULT_CAPACITY);
+        let piece = |start: u32| {
             Report::new(
-                "https://cdn.example.com/video.mp4?bytestart=0&byteend=1023",
+                &format!(
+                    "https://cdn.example.com/clip.mp4?sig=a&bytestart={start}&byteend={}",
+                    start + 99
+                ),
                 Some("video/mp4"),
                 "https://example.com/watch",
                 None,
             )
-            .expect_err("a range-marked MP4 is a fragment"),
-            Refusal::SegmentStream
-        );
+            .expect("a piece is captured")
+        };
+
+        let first = catalog.record(piece(0));
+        let second = catalog.record(piece(100));
+
+        assert!(second.duplicate);
+        assert_eq!(first.id, second.id);
+        assert_eq!(catalog.len(), 1);
     }
 
     fn header(name: &str, value: &str) -> CapturedHeader {

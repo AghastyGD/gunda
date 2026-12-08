@@ -36,7 +36,10 @@ use crate::dash;
 use crate::error::ManifestError;
 use crate::hls;
 use crate::mux::{MuxError, mux_mp4};
-use crate::plan::{HlsOutcome, TrackPlan, plan_dash_selected, plan_hls, plan_hls_selected};
+use crate::plan::{
+    HlsOutcome, StreamKind, StreamResource, TrackPlan, plan_dash_selected, plan_hls,
+    plan_hls_selected,
+};
 use crate::presentation::{self, Presentation};
 use crate::resume::{
     PlanFingerprint, ResumePersistence, StreamResumeState, StreamResumeStore, TrackCheckpoint,
@@ -371,6 +374,13 @@ impl StreamExecutor {
         &self,
         request: &RequestContext,
     ) -> Result<(TrackPlan, Option<String>), DownloadFailure> {
+        if let Some(audio) = request.companion() {
+            return Ok((
+                companion_plan(request.url(), audio).map_err(manifest_failure)?,
+                None,
+            ));
+        }
+
         let (bytes, content_type) = open_manifest(&self.client, request).await?;
         let base = request.url().clone();
         let text = str::from_utf8(&bytes).map_err(|_| not_textual())?;
@@ -544,6 +554,21 @@ impl StreamExecutor {
 
         Some(total)
     }
+}
+
+/// Plans a picture file and a sound file as the two tracks of one output.
+fn companion_plan(video: &Url, audio: &Url) -> Result<TrackPlan, ManifestError> {
+    let whole = |url: &Url, container: Container| {
+        TrackPlan::new(
+            StreamKind::Dash,
+            vec![StreamResource::new(url.clone(), None)],
+            None,
+            None,
+        )
+        .map(|plan| plan.with_container_hint(container))
+    };
+
+    whole(video, Container::Mp4)?.with_audio(whole(audio, Container::M4a)?)
 }
 
 /// Collects one finished metadata probe.

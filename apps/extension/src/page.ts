@@ -207,8 +207,7 @@ function installPageAgent(): void {
       const parsed = new URL(url, location.href);
       if (
         /^https?:$/.test(parsed.protocol) &&
-        MEDIA_FILE_PATH.test(parsed.pathname) &&
-        !['bytestart', 'byteend', 'range'].some((name) => parsed.searchParams.has(name))
+        MEDIA_FILE_PATH.test(parsed.pathname)
       ) {
         window.postMessage(
           {

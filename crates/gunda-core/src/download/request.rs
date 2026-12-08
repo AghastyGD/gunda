@@ -83,6 +83,7 @@ pub struct RequestContext {
     url: Url,
     headers: Vec<RequestHeader>,
     selection: Option<ExecutionSelection>,
+    companion: Option<Url>,
 }
 
 impl RequestContext {
@@ -92,6 +93,7 @@ impl RequestContext {
             url,
             headers,
             selection: None,
+            companion: None,
         }
     }
 
@@ -99,6 +101,14 @@ impl RequestContext {
     #[must_use]
     pub fn with_selection(mut self, selection: ExecutionSelection) -> Self {
         self.selection = Some(selection);
+
+        self
+    }
+
+    /// A second resource whose track is muxed into the same output.
+    #[must_use]
+    pub fn with_companion(mut self, companion: Url) -> Self {
+        self.companion = Some(companion);
 
         self
     }
@@ -116,6 +126,11 @@ impl RequestContext {
     #[must_use]
     pub const fn selection(&self) -> Option<&ExecutionSelection> {
         self.selection.as_ref()
+    }
+
+    #[must_use]
+    pub const fn companion(&self) -> Option<&Url> {
+        self.companion.as_ref()
     }
 
     #[must_use]

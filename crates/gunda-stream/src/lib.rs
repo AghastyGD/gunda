@@ -9,6 +9,7 @@
 mod container;
 mod error;
 mod executor;
+mod layout;
 mod presentation;
 mod resume;
 mod selection;
@@ -27,6 +28,7 @@ pub use executor::{
     StreamExecutor, StreamPreparedTransfer, StreamRestartResetError, StreamStagedTransfer,
     output_filename,
 };
+pub use layout::{FragmentedTracks, LAYOUT_BYTES, fragmented_tracks};
 pub use mux::{MuxError, mux_mp4};
 pub use plan::{
     HlsOutcome, StreamKind, StreamResource, TrackPlan, plan_dash, plan_hls, substitute_template,

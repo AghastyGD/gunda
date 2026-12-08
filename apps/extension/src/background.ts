@@ -20,6 +20,8 @@ const SEGMENT_TYPES = /^video\/(mp2t|iso\.segment)$/i;
 const MEDIA_EXTENSIONS =
   /\.(m3u8|mpd|mp4|m4v|webm|mkv|mov|flv|avi|wmv|mpeg|mpg|3gp|ogv|mp3|m4a|aac|ogg|oga|opus|flac|wav)$/i;
 const SEGMENT_EXTENSIONS = /\.(ts|m4s)$/i;
+// Query fields a player adds to fetch one piece of a file.
+const RANGE_FIELD = /^(?:bytestart|byteend|bytes|range)(?:=|$)/i;
 const SESSION_HEADERS = new Set(['cookie', 'authorization', 'referer', 'origin', 'user-agent']);
 const SENT_HEADERS_TTL_MS = 2 * 60 * 1000;
 const SENT_HEADERS_LIMIT = 256;
@@ -492,7 +494,7 @@ function reportCandidate(candidate: CandidateReport): void {
   }
 
   const now = Date.now();
-  const key = `${candidate.url}\u0000${candidate.filename ?? ''}\u0000${candidate.size_bytes ?? ''}`;
+  const key = `${wholeFile(candidate.url)}\u0000${candidate.filename ?? ''}\u0000${candidate.size_bytes ?? ''}`;
   const last = seen.get(key);
   if (last !== undefined && now - last < DEDUP_WINDOW_MS) {
     return;
@@ -788,13 +790,27 @@ function looksLikeMedia(url: string, contentType: string): boolean {
 }
 
 function isSegment(url: string, contentType: string): boolean {
-  const parsed = new URL(url);
+  return SEGMENT_TYPES.test(contentType) || SEGMENT_EXTENSIONS.test(new URL(url).pathname);
+}
 
-  return (
-    SEGMENT_TYPES.test(contentType) ||
-    SEGMENT_EXTENSIONS.test(parsed.pathname) ||
-    /[?&](?:bytestart|byteend|range)=/i.test(parsed.search)
-  );
+function wholeFile(url: string): string {
+  const parsed = new URL(url);
+  const kept = parsed.search
+    .slice(1)
+    .split('&')
+    .filter((field) => field && !RANGE_FIELD.test(field));
+  parsed.search = kept.join('&');
+  return parsed.href;
+}
+
+function hasRangeField(url: string): boolean {
+  return new URL(url).search.slice(1).split('&').some((field) => RANGE_FIELD.test(field));
+}
+
+// The size of the whole file, when a response is one piece of it.
+function rangeTotal(contentRange: string): number | null {
+  const total = /^bytes\s+(?:\d+-\d+|\*)\/(\d+)$/i.exec(contentRange.trim())?.[1];
+  return total === undefined ? null : declaredSize(total);
 }
 
 function downloadFilename(filename: string | undefined): string | null {
@@ -1542,9 +1558,16 @@ chrome.webRequest.onResponseStarted.addListener(
       return;
     }
 
-    const contentRange = headerValue(details.responseHeaders, 'content-range');
-    if (details.statusCode === 206 || contentRange || isSegment(details.url, contentType)) {
+    if (isSegment(details.url, contentType)) {
       return;
+    }
+    // A piece of a file is reported as the file: the daemon drops the range fields.
+    const contentRange = headerValue(details.responseHeaders, 'content-range');
+    let size: number | null = null;
+    if (contentRange) {
+      size = rangeTotal(contentRange);
+    } else if (details.statusCode === 200 && !hasRangeField(details.url)) {
+      size = declaredSize(headerValue(details.responseHeaders, 'content-length'));
     }
 
     void attribute(details.tabId).then((page) => {
@@ -1552,10 +1575,7 @@ chrome.webRequest.onResponseStarted.addListener(
         reportCandidate({
           url: details.url,
           content_type: contentType || null,
-          size_bytes:
-            details.statusCode === 200
-              ? declaredSize(headerValue(details.responseHeaders, 'content-length'))
-              : null,
+          size_bytes: size,
           page_url: page.url,
           page_title: page.title,
         });

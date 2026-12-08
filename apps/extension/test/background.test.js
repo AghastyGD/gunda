@@ -639,6 +639,77 @@ test('a captured resource carries the session headers the browser sent', async (
   ]);
 });
 
+test('pieces of one file are reported once without a size', async () => {
+  const { socket, triggerResponse } = await connected();
+
+  for (const [start, end] of [
+    [0, 999],
+    [1000, 1999],
+  ]) {
+    triggerResponse({
+      tabId: 3,
+      url: `https://cdn.example.com/clip.mp4?sig=a%2Bb&bytestart=${start}&byteend=${end}`,
+      type: 'xmlhttprequest',
+      statusCode: 200,
+      responseHeaders: [
+        { name: 'content-type', value: 'video/mp4' },
+        { name: 'content-length', value: '1000' },
+      ],
+    });
+  }
+  await settle();
+
+  const candidates = socket.sent
+    .map((entry) => JSON.parse(entry))
+    .filter((entry) => entry.kind === 'candidate');
+  assert.equal(candidates.length, 1);
+  assert.equal(
+    candidates[0].url,
+    'https://cdn.example.com/clip.mp4?sig=a%2Bb&bytestart=0&byteend=999',
+  );
+  assert.equal(candidates[0].size_bytes, null);
+});
+
+test('a partial response is reported with the size of the whole file', async () => {
+  const { socket, triggerResponse } = await connected();
+
+  triggerResponse({
+    tabId: 3,
+    url: 'https://cdn.example.com/movie.mp4',
+    type: 'media',
+    statusCode: 206,
+    responseHeaders: [
+      { name: 'content-type', value: 'video/mp4' },
+      { name: 'content-range', value: 'bytes 0-1023/52428800' },
+      { name: 'content-length', value: '1024' },
+    ],
+  });
+  await settle();
+
+  const candidate = socket.sent
+    .map((entry) => JSON.parse(entry))
+    .find((entry) => entry.kind === 'candidate');
+  assert.ok(candidate);
+  assert.equal(candidate.size_bytes, 52428800);
+});
+
+test('a stream segment is not reported', async () => {
+  const { socket, triggerResponse } = await connected();
+
+  triggerResponse({
+    tabId: 3,
+    url: 'https://cdn.example.com/video/chunk-12.m4s',
+    type: 'xmlhttprequest',
+    statusCode: 200,
+    responseHeaders: [{ name: 'content-type', value: 'video/iso.segment' }],
+  });
+  await settle();
+
+  assert.ok(
+    !socket.sent.map((entry) => JSON.parse(entry)).some((entry) => entry.kind === 'candidate'),
+  );
+});
+
 test('session headers are never queued into browser storage', async () => {
   const harness = install();
   harness.triggerRequest(SESSION_REQUEST);

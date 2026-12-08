@@ -1017,6 +1017,60 @@ async fn a_presentation_that_keeps_its_sound_apart_is_fetched_and_muxed() {
     );
 }
 
+#[tokio::test]
+async fn a_picture_file_and_its_sound_file_are_fetched_whole_and_muxed() {
+    let video = [
+        initialization(b"vide", 30_000),
+        segment(0, &[(0xa1, 4)], 1000),
+        segment(1000, &[(0xa2, 4)], 1000),
+    ]
+    .concat();
+    let audio = [
+        initialization(b"soun", 44_100),
+        segment(0, &[(0xb1, 8)], 1024),
+    ]
+    .concat();
+    let measured = u64::try_from(video.len() + audio.len()).expect("a fixture length");
+
+    // A site that fetches its tracks apart serves both as `video/mp4`.
+    let entry = serve(
+        &[
+            ("/clip/video.mp4", "video/mp4", &video),
+            ("/clip/audio.mp4", "video/mp4", &audio),
+        ],
+        "/clip/video.mp4",
+    )
+    .await;
+    let companion = entry.join("audio.mp4").expect("audio URL");
+
+    let directory = tempfile::tempdir().expect("temp directory must exist");
+    let executor = StreamExecutor::new(HttpClient::new().expect("client must build"));
+    let mut input = input_unnamed(entry, directory.path());
+    input.request = input.request.with_companion(companion);
+
+    let prepared = executor.prepare(input).await.expect("prepare must succeed");
+    assert_eq!(prepared.total_bytes(), Some(measured));
+    assert_eq!(
+        prepared.planned_destination().final_path(),
+        directory.path().join("video.mp4").as_path()
+    );
+    assert_eq!(prepared.resource().kind(), ResourceKind::Dash);
+
+    let TransferOutcome::Finished(staged) =
+        prepared.transfer().await.expect("transfer must succeed")
+    else {
+        panic!("the transfer must finish");
+    };
+    let output = staged.finalize().await.expect("finalize must succeed");
+    let bytes = std::fs::read(output.destination.final_path()).expect("output must be readable");
+
+    let first = position_of(&bytes, &[0xa1; 4]).expect("the first video sample is published");
+    let second = position_of(&bytes, &[0xa2; 4]).expect("the second video sample is published");
+    let sound = position_of(&bytes, &[0xb1; 8]).expect("the audio sample is published");
+    assert!(first < second && second < sound);
+    assert!(position_of(&bytes, b"soun").is_some());
+}
+
 // The fixtures below are a transport-stream presentation, which is what HLS
 // serves when a playlist carries no `EXT-X-MAP`. The muxer has to demux both
 // tracks before it can write a file, so these fixtures build real packets and

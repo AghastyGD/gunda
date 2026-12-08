@@ -339,6 +339,18 @@ test('reports complete media URLs from resource timing', () => {
   ]);
 });
 
+test('reports a piece of a media file from resource timing', () => {
+  const { messages } = install(
+    async () => new Response(),
+    undefined,
+    MockXMLHttpRequest,
+    [{ name: 'https://cdn.example.com/clip.mp4?bytes=0-65535' }],
+  );
+
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].url, 'https://cdn.example.com/clip.mp4?bytes=0-65535');
+});
+
 test('forwards media hints from JSON on an unrecognised site', async () => {
   const response = new Response(
     JSON.stringify({
