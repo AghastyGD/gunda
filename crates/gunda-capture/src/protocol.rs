@@ -1,13 +1,5 @@
-//! The capture wire protocol.
-//!
-//! Messages are JSON objects with a `kind` field. The extension is free to send
-//! fields this build does not know: unknown fields are ignored on purpose, so a
-//! newer extension keeps working with an older Gunda. An unknown `kind`, on the
-//! other hand, is refused rather than guessed at.
-//!
-//! A browser download can be recorded and queued in one message. The extension
-//! uses that confirmation to cancel the browser's own copy, so a daemon that
-//! does not advertise the capability is left to finish the download itself.
+//! JSON messages tagged by `kind`. Unknown fields are ignored for newer
+//! extensions; an unknown `kind` is refused.
 
 use std::fmt;
 
@@ -16,7 +8,6 @@ use serde_json::Value;
 
 use crate::error::CaptureError;
 
-/// The protocol version this build speaks.
 pub const PROTOCOL_VERSION: u32 = 3;
 
 /// Capability name for recording and queueing a browser download in one step.
@@ -24,7 +15,6 @@ pub const FEATURE_BROWSER_DOWNLOAD: &str = "browser_download";
 
 pub const FEATURE_BROWSER_SESSION: &str = "browser_session";
 
-/// Largest message accepted, in bytes.
 pub use crate::websocket::MAX_MESSAGE_BYTES;
 
 /// One downloadable format shown by the browser player control.
@@ -65,6 +55,13 @@ pub struct CapturedHeader {
     pub value: String,
 }
 
+/// Request headers the browser sends to one origin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiteHeaders {
+    pub origin: String,
+    pub headers: Vec<CapturedHeader>,
+}
+
 impl fmt::Debug for CapturedHeader {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CapturedHeader")
@@ -76,8 +73,7 @@ impl fmt::Debug for CapturedHeader {
 
 /// Why a report was not turned into a candidate.
 ///
-/// The reasons are stable strings so the extension can show its own message
-/// for each one: the desktop and the extension are versioned separately.
+/// The strings are stable: the extension and the daemon ship separately.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Refusal {
@@ -152,11 +148,7 @@ pub enum ClientMessage {
         headers: Vec<CapturedHeader>,
     },
 
-    /// A browser download the extension wants Gunda to take over.
-    ///
-    /// The daemon records the report and queues a download before answering.
-    /// The extension sends this only after the user confirms in its start
-    /// window; the browser's own copy has already been cancelled by then.
+    /// A browser download for Gunda to take over, sent after the user starts it.
     DownloadBrowser {
         /// The resource URL, absolute and `http` or `https`.
         url: String,
@@ -192,6 +184,8 @@ pub enum ClientMessage {
         page_title: Option<String>,
         /// Parsed JSON, already bounded by the message limit.
         document: Value,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        headers: Vec<SiteHeaders>,
     },
 
     /// Queues a captured presentation for one page.
@@ -238,15 +232,9 @@ pub enum ServerMessage {
         features: Vec<String>,
     },
     /// The report is now a candidate.
-    Accepted {
-        /// The candidate's identifier.
-        id: u64,
-    },
+    Accepted { id: u64 },
     /// The report matched a candidate that was already recorded.
-    Duplicate {
-        /// The candidate's identifier.
-        id: u64,
-    },
+    Duplicate { id: u64 },
     /// Extracted presentations stored from one source document.
     Recorded {
         accepted: Vec<u64>,
@@ -281,10 +269,7 @@ pub enum ServerMessage {
     },
 }
 
-/// Parses one message from the extension.
-///
-/// The size limit is enforced here as well as in the transport so that a caller
-/// driving this function directly cannot be made to parse an unbounded string.
+/// Parses one message from the extension, refusing anything over the size limit.
 pub fn parse_client_message(text: &str) -> Result<ClientMessage, CaptureError> {
     if text.len() > MAX_MESSAGE_BYTES {
         return Err(CaptureError::Protocol("the message was too large"));
@@ -295,9 +280,6 @@ pub fn parse_client_message(text: &str) -> Result<ClientMessage, CaptureError> {
 }
 
 /// Encodes one message for the extension.
-///
-/// Encoding this crate's own types cannot fail; the fallback keeps the
-/// signature total rather than panicking inside a connection task.
 #[must_use]
 pub fn encode_server_message(message: &ServerMessage) -> String {
     serde_json::to_string(message).unwrap_or_else(|_| {

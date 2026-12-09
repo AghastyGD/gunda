@@ -1,19 +1,5 @@
-//! The loopback listener the extension connects to.
-//!
-//! The listener owns the catalog. A connection never touches it directly: it
-//! submits a report over a channel and waits for the identifier, so the catalog
-//! is mutated in exactly one place and two connections cannot interleave.
-//!
-//! Order of business on a connection:
-//!
-//! 1. the WebSocket upgrade is completed;
-//! 2. the request path and origin are checked;
-//! 3. the greeting must arrive within [`GREETING_DEADLINE`] and carry the token;
-//! 4. only then are reports accepted.
-//!
-//! The upgrade is answered before the policy is applied, so a refused client
-//! sees a completed upgrade and then a closed connection. Nothing is reported,
-//! and nothing about the refusal is explained, before step 3 passes.
+//! The loopback listener the extension connects to. It alone changes the
+//! catalog; connections send it their reports.
 
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
@@ -37,7 +23,7 @@ use crate::extractor;
 use crate::pairing::PairingToken;
 use crate::protocol::{
     CaptureDownloadStatus, ClientMessage, FEATURE_BROWSER_DOWNLOAD, FEATURE_BROWSER_SESSION,
-    MediaFormat, PROTOCOL_VERSION, Refusal, ServerMessage, encode_server_message,
+    MediaFormat, PROTOCOL_VERSION, Refusal, ServerMessage, SiteHeaders, encode_server_message,
     parse_client_message,
 };
 use crate::websocket::WebSocket;
@@ -48,15 +34,11 @@ pub const DEFAULT_PATH: &str = "/capture";
 /// How long a client has to complete the handshake, or to greet.
 const GREETING_DEADLINE: Duration = Duration::from_secs(10);
 
-/// How many connections may be open at once. When full, the connection idle
-/// longest is closed to admit a new one, so sockets a browser leaks cannot lock
-/// the extension out.
+// When full, the connection idle longest is closed: a browser can leak sockets.
 const MAX_CONNECTIONS: usize = 8;
 
-/// How many reports may be waiting to be recorded.
 const SUBMISSION_CAPACITY: usize = 64;
 
-/// How many instructions may be waiting for the listener.
 const COMMAND_CAPACITY: usize = 16;
 
 const EXPIRY_INTERVAL: Duration = Duration::from_secs(10 * 60);
@@ -165,10 +147,7 @@ enum CaptureRequest {
     },
 }
 
-/// A snapshot of the capture catalog.
-///
-/// A snapshot is immutable and cheap to clone: the listener publishes a new one
-/// after every change, and a reader never holds a lock on the catalog.
+/// A snapshot of the capture catalog, published after every change.
 #[derive(Debug, Clone, Default)]
 pub struct CatalogView {
     candidates: Arc<[Candidate]>,
@@ -580,8 +559,7 @@ async fn converse(
             }
 
             if !token.matches(&offered) {
-                // Say nothing at all: a client without the token learns nothing
-                // from the refusal, not even that the listener exists.
+                // A client without the token is not told why it was refused.
                 return Err(CaptureError::Protocol("the pairing token did not match"));
             }
 
@@ -707,7 +685,14 @@ async fn converse(
                 page_url,
                 page_title,
                 document,
-            }) => match source_reports(&source_url, &page_url, page_title.as_deref(), &document) {
+                headers,
+            }) => match source_reports(
+                &source_url,
+                &page_url,
+                page_title.as_deref(),
+                &document,
+                &headers,
+            ) {
                 Ok(reports) => {
                     let mut accepted = Vec::with_capacity(reports.len());
                     let mut duplicates = Vec::with_capacity(reports.len());
@@ -973,6 +958,7 @@ fn source_reports(
     page_url: &str,
     page_title: Option<&str>,
     document: &serde_json::Value,
+    sites: &[SiteHeaders],
 ) -> Result<Vec<Report>, Refusal> {
     let source_url = Url::parse(source_url).map_err(|_| Refusal::UnsupportedUrl)?;
     let page_url = Url::parse(page_url).map_err(|_| Refusal::UnsupportedUrl)?;
@@ -983,7 +969,7 @@ fn source_reports(
 
     extractor::extract(&page_url, &source_url, document)?
         .into_iter()
-        .map(|presentation| Report::from_extracted(presentation, &page_url, page_title))
+        .map(|presentation| Report::from_extracted(presentation, &page_url, page_title, sites))
         .collect()
 }
 
@@ -1016,10 +1002,8 @@ async fn respond(
 
 /// Whether a connection's origin may report captures.
 ///
-/// A browser extension sends an extension origin; a page sends its own site
-/// origin. Rejecting site origins means a page cannot use the listener even if
-/// it somehow learned the token. A client that sends no origin at all is a
-/// native one -- the tests, or a script -- and is judged by the token alone.
+/// Pages send their site origin and are refused even with the token. A client
+/// without an origin is native and is judged by the token alone.
 fn origin_allowed(origin: Option<&str>) -> bool {
     match origin {
         Some(origin) => EXTENSION_SCHEMES
@@ -1043,7 +1027,7 @@ mod tests {
     };
     use crate::candidate::{Catalog, Report};
     use crate::pairing::PairingToken;
-    use crate::protocol::{ClientMessage, PROTOCOL_VERSION};
+    use crate::protocol::{CapturedHeader, ClientMessage, PROTOCOL_VERSION, SiteHeaders};
     use crate::test_client::TestClient;
 
     const EXTENSION_ORIGIN: &str = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
@@ -1059,11 +1043,64 @@ mod tests {
     }
 
     fn record_source(catalog: &mut Catalog, page_url: &str, document: &serde_json::Value) {
-        for report in source_reports("https://example.com/api/graphql", page_url, None, document)
-            .expect("the source has media")
+        for report in source_reports(
+            "https://example.com/api/graphql",
+            page_url,
+            None,
+            document,
+            &[],
+        )
+        .expect("the source has media")
         {
             catalog.record(report);
         }
+    }
+
+    #[test]
+    fn a_source_video_gets_the_headers_sent_to_its_own_origin() {
+        let header = |name: &str, value: &str| CapturedHeader {
+            name: name.to_owned(),
+            value: value.to_owned(),
+        };
+        let sites = [
+            SiteHeaders {
+                origin: String::from("https://other.example"),
+                headers: vec![header("Cookie", "other=1")],
+            },
+            SiteHeaders {
+                origin: String::from("https://cdn.example"),
+                headers: vec![header("Referer", "https://player.example/")],
+            },
+        ];
+        let document = json!({
+            "sources": [
+                {"src": "https://cdn.example/1/360.mp4", "quality": "360p"},
+                {"src": "https://cdn.example/1/720.mp4", "quality": "720p"}
+            ]
+        });
+
+        let mut catalog = Catalog::new(4);
+        for report in source_reports(
+            "https://player.example/video/1/",
+            "https://site.example/watch/1.html",
+            None,
+            &document,
+            &sites,
+        )
+        .expect("the source has media")
+        {
+            catalog.record(report);
+        }
+
+        let [candidate] = catalog.candidates() else {
+            panic!("the qualities form one video");
+        };
+        let headers = candidate
+            .request_headers()
+            .iter()
+            .map(|header| (header.name(), header.value()))
+            .collect::<Vec<_>>();
+        assert_eq!(headers, [("referer", "https://player.example/")]);
     }
 
     #[test]

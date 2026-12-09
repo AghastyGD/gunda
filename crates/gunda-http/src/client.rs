@@ -3,7 +3,7 @@ use std::time::Duration;
 use gunda_core::download::RequestContext;
 use reqwest::header::{
     ACCEPT_ENCODING, CONTENT_ENCODING, CONTENT_LENGTH, CONTENT_RANGE, CONTENT_TYPE, ETAG,
-    HeaderMap, HeaderName, HeaderValue, IF_RANGE, LOCATION, RANGE,
+    HeaderMap, HeaderName, HeaderValue, IF_RANGE, LOCATION, RANGE, REFERER, USER_AGENT,
 };
 use reqwest::{Client, Method, StatusCode};
 
@@ -114,15 +114,7 @@ impl HttpClient {
             let next = url.join(location).map_err(|_| HttpError::InvalidMetadata)?;
             validate_redirect(&url, &next)?;
             if url.origin() != next.origin() {
-                // Caller headers may contain credentials, including custom tokens.
-                // Only transport-owned headers travel to a different origin.
-                let mut transport_headers = HeaderMap::new();
-                for name in [ACCEPT_ENCODING, RANGE, IF_RANGE] {
-                    if let Some(value) = headers.get(&name) {
-                        transport_headers.insert(name, value.clone());
-                    }
-                }
-                headers = transport_headers;
+                headers = cross_origin_headers(&headers);
             }
             url = next;
         }
@@ -220,17 +212,10 @@ impl HttpClient {
         Ok(HttpRangeBody::new(HttpBody::new(response, metadata), range))
     }
 
-    /// Opens an explicit byte interval of a resource.
+    /// Opens exactly `first..=last` of a resource, as a manifest addresses it.
     ///
-    /// Unlike [`Self::open_range`], which resumes from an offset to the end of
-    /// a representation and requires a strong validator, this requests exactly
-    /// `first..=last` and needs no `If-Range`: the interval comes from the
-    /// resource's own manifest, so absolute positions are meaningful, and the
-    /// response is rejected unless the server returns precisely that interval.
-    ///
-    /// A server that ignores `Range` answers `200 OK` with the whole resource.
-    /// Accepting that would append an entire file where one segment was asked
-    /// for, so it is reported as an unexpected status instead.
+    /// No `If-Range` is sent. Any response other than that interval, including
+    /// `200 OK` with the whole resource, is an unexpected status.
     pub async fn open_byte_range(
         &self,
         request: &RequestContext,
@@ -302,6 +287,29 @@ fn ensure_single_interval(metadata: &HttpInspection) -> Result<(), HttpError> {
     }
 
     Ok(())
+}
+
+// Caller headers may carry credentials, including custom tokens, so another
+// origin gets what a browser sends there: the agent and the referring origin.
+fn cross_origin_headers(headers: &HeaderMap) -> HeaderMap {
+    let mut kept = HeaderMap::new();
+    for name in [ACCEPT_ENCODING, RANGE, IF_RANGE, USER_AGENT] {
+        if let Some(value) = headers.get(&name) {
+            kept.insert(name, value.clone());
+        }
+    }
+    let referrer = headers
+        .get(REFERER)
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| url::Url::parse(value).ok())
+        .filter(|referrer| matches!(referrer.scheme(), "http" | "https"))
+        .and_then(|referrer| {
+            HeaderValue::try_from(format!("{}/", referrer.origin().ascii_serialization())).ok()
+        });
+    if let Some(referrer) = referrer {
+        kept.insert(REFERER, referrer);
+    }
+    kept
 }
 
 fn validate_redirect(current: &url::Url, next: &url::Url) -> Result<(), HttpError> {

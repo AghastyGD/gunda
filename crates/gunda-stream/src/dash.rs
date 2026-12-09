@@ -1,11 +1,5 @@
-//! MPEG-DASH manifest parsing.
-//!
-//! Only the addressing schemes that can be turned into a finite, ordered
-//! download plan are interpreted: `SegmentTemplate` (with `$Number$` or a
-//! `SegmentTimeline`), inline `SegmentList`, and single-file representations
-//! whose `BaseURL` points at one resource. Anything that needs a
-//! `sidx` segment index, a live timeline, or track muxing is refused by name
-//! rather than guessed at.
+//! MPEG-DASH manifest parsing for `SegmentTemplate`, `SegmentList` and
+//! single-file `BaseURL` addressing.
 
 use crate::error::{ManifestError, UnsupportedFeature};
 use crate::xml::{self, Node};
@@ -534,9 +528,6 @@ impl Mpd {
     }
 
     /// Returns the only period that carries media.
-    ///
-    /// Multi-period presentations are refused by the plan builder because
-    /// stitching periods requires re-encoding decisions this engine cannot make.
     pub fn media_period(&self) -> Result<&Period, ManifestError> {
         let mut populated = self.periods.iter().filter(|period| !period.is_empty());
 

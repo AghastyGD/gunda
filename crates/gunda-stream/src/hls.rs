@@ -1,7 +1,5 @@
-//! HTTP Live Streaming playlist parsing.
-//!
-//! Only the tags needed to build a download plan are interpreted. Unknown tags
-//! are ignored, which is what the HLS specification requires of clients.
+//! HTTP Live Streaming playlist parsing. Unknown tags are ignored, as the
+//! specification requires.
 
 use crate::error::ManifestError;
 
@@ -80,10 +78,7 @@ impl ResourceRef {
     }
 }
 
-/// The encryption declared for a media segment.
-///
-/// The engine does not decrypt, but it must be able to recognize encryption and
-/// refuse the plan instead of publishing ciphertext as a finished video.
+/// The encryption declared for a media segment. Encrypted plans are refused.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct KeyRef {
     method: String,
@@ -331,8 +326,6 @@ impl MasterPlaylist {
     }
 
     /// Selects the highest-bandwidth variant, preferring declared resolutions.
-    ///
-    /// Bandwidth is the only ordering signal every master playlist provides.
     #[must_use]
     pub fn best_variant(&self) -> Option<&Variant> {
         self.variants.iter().max_by_key(|variant| {
@@ -454,8 +447,6 @@ fn parse_duration_millis(value: &str) -> Result<u64, ManifestError> {
         return Err(ManifestError::InvalidNumber);
     }
 
-    // Round to the nearest millisecond; totals stay well inside u64 for any
-    // realistic presentation length.
     Ok((seconds * 1000.0).round() as u64)
 }
 
@@ -476,9 +467,7 @@ fn parse_resolution(value: &str) -> Result<(u32, u32), ManifestError> {
 
 /// Parses an HLS playlist of either kind.
 pub fn parse(text: &str) -> Result<Playlist, ManifestError> {
-    // The specification requires the first line of every playlist to be the
-    // `#EXTM3U` header; requiring it is also what keeps arbitrary text (an HTML
-    // error page, a JSON body) from being read as one giant segment list.
+    // `#EXTM3U` must come first, which also keeps an error page from parsing.
     let text = text.strip_prefix('\u{feff}').unwrap_or(text);
 
     match text.lines().map(str::trim).find(|line| !line.is_empty()) {
@@ -514,7 +503,7 @@ pub fn parse(text: &str) -> Result<Playlist, ManifestError> {
 
         let Some(tag) = line.strip_prefix('#') else {
             if line.starts_with("data:") {
-                // Unsupported, and ignoring it would silently truncate output.
+                // Ignoring it would truncate the output.
                 return Err(ManifestError::Unsupported(
                     crate::error::UnsupportedFeature::DataUriSegments,
                 ));

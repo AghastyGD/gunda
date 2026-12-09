@@ -1,13 +1,5 @@
-//! The shared secret that guards the capture channel.
-//!
-//! The listener is bound to loopback, but loopback is reachable from every page
-//! in the browser, so the port alone cannot be the thing that keeps other
-//! people out. Every connection must present this token *and* come from an
-//! extension origin before it may report anything.
-//!
-//! The token is generated once and stored in the application's data directory.
-//! The user pastes it into the extension, which is the one manual step that
-//! pairs the two halves of the feature.
+//! The token the extension presents. Every page can reach loopback, so the
+//! port alone does not keep other clients out.
 
 use std::fmt;
 use std::fs;
@@ -16,16 +8,11 @@ use std::path::{Path, PathBuf};
 
 use crate::error::CaptureError;
 
-/// Length of a pairing token in bytes, before encoding.
 const TOKEN_BYTES: usize = 32;
 
-/// Length of an encoded pairing token, in characters.
 const TOKEN_LENGTH: usize = TOKEN_BYTES * 2;
 
-/// A shared secret the extension must present.
-///
-/// The value is deliberately not printable through `Debug` or `Display`: a
-/// token must never reach a log through a struct that happens to contain one.
+/// A shared secret the extension must present. It has no `Debug` or `Display`.
 #[derive(Clone, PartialEq, Eq)]
 pub struct PairingToken(String);
 
@@ -47,7 +34,7 @@ impl PairingToken {
     /// # Errors
     ///
     /// Returns [`CaptureError::InvalidToken`] unless the value is exactly
-    /// [`TOKEN_BYTES`] bytes of hexadecimal.
+    /// 64 hexadecimal characters.
     pub fn parse(value: &str) -> Result<Self, CaptureError> {
         let value = value.trim();
 
@@ -64,12 +51,7 @@ impl PairingToken {
         &self.0
     }
 
-    /// Compares a presented token.
-    ///
-    /// The comparison does not stop at the first difference. The length is
-    /// still visible in the timing, which is unavoidable for a fixed-length
-    /// secret and not useful to an attacker who cannot measure it across
-    /// loopback traffic anyway.
+    /// Compares a presented token in time that does not depend on where it differs.
     #[must_use]
     pub fn matches(&self, presented: &str) -> bool {
         let presented = presented.trim().to_ascii_lowercase();
@@ -97,10 +79,6 @@ pub fn endpoint_path(directory: &Path) -> PathBuf {
 }
 
 /// Reads the active capture endpoint, if one was published.
-///
-/// # Errors
-///
-/// Returns an I/O error if the file exists but cannot be read.
 pub fn load_endpoint(path: &Path) -> io::Result<Option<String>> {
     match fs::read_to_string(path) {
         Ok(endpoint) => Ok(Some(endpoint.trim().to_owned())),
@@ -110,10 +88,6 @@ pub fn load_endpoint(path: &Path) -> io::Result<Option<String>> {
 }
 
 /// Publishes the endpoint of a running capture listener.
-///
-/// # Errors
-///
-/// Returns an I/O error if the endpoint cannot be written.
 pub fn save_endpoint(path: &Path, endpoint: &str) -> io::Result<()> {
     if let Some(directory) = path.parent() {
         fs::create_dir_all(directory)?;
@@ -148,8 +122,7 @@ pub fn save_token(path: &Path, token: &PairingToken) -> Result<(), CaptureError>
     let mut options = fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
 
-    // The token is a secret. Keep it owner-only where the platform expresses
-    // that as a file mode.
+    // Owner-only where the platform has file modes.
     #[cfg(unix)]
     {
         use std::os::unix::fs::OpenOptionsExt as _;
@@ -181,7 +154,6 @@ pub fn load_or_create_token(path: &Path) -> Result<PairingToken, CaptureError> {
     Ok(token)
 }
 
-/// Encodes bytes as lowercase hexadecimal.
 fn encode_hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
 

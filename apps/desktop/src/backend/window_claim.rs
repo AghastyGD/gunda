@@ -37,8 +37,7 @@ impl WindowLease {
 
 /// Claims the window for one download, or the main window when `download` is absent.
 ///
-/// When Gundad cannot be reached the window opens anyway, since showing it is
-/// more useful than refusing.
+/// The window opens even when Gundad cannot be reached.
 pub fn claim_window(directory: PathBuf, download: Option<DownloadId>) -> WindowClaim {
     let window = Arc::new(OnceLock::new());
     let (claimed, outcome) = std_mpsc::channel();

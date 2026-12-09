@@ -617,9 +617,10 @@ async function lookupFormats(video: HTMLVideoElement): Promise<FormatResponse | 
   return listFormats(video);
 }
 
-// Shorts and Reels reuse one video element, so a list belongs to the page it was found on.
+// Shorts and Reels reuse one video element, and players switch quality by
+// changing its source, so a list belongs to the page and source it was found on.
 function findFormats(video: HTMLVideoElement): Promise<FormatResponse | undefined> {
-  const key = `${location.href} ${mediaPage(video) ?? ''}`;
+  const key = `${location.href} ${mediaPage(video) ?? ''} ${video.currentSrc}`;
   const cached = formatLookups.get(video);
   if (cached && cached.key === key && Date.now() - cached.at < FORMATS_FRESH_MS) {
     return cached.result;

@@ -41,7 +41,7 @@ pub trait PreparedTransfer: Send + Sized {
 
     fn total_bytes(&self) -> Option<u64>;
 
-    /// Whether the total is derived rather than measured from every resource.
+    /// Whether the total is estimated.
     fn total_bytes_is_estimated(&self) -> bool {
         false
     }
@@ -64,7 +64,7 @@ pub trait PreparedTransfer: Send + Sized {
         false
     }
 
-    /// Returns the output path planned for this executino.
+    /// Returns the output path planned for this execution.
     fn planned_destination(&self) -> ResolvedDestination;
 
     /// Writes staging output without progress observation.
@@ -89,7 +89,7 @@ pub trait PreparedTransfer: Send + Sized {
     ) -> impl Future<Output = Result<TransferOutcome<Self::Staged>, DownloadFailure>> + Send;
 }
 
-/// Fully transferred stagin output that has not been published
+/// Fully transferred staging output that has not been published
 pub trait StagedTransfer: Send + Sized {
     fn written_bytes(&self) -> u64;
 

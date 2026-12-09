@@ -1,7 +1,4 @@
-//! A minimal WebSocket client for capture integration tests.
-//!
-//! The test client masks frames as a browser does, so integrations exercise the
-//! same wire behavior as the extension.
+//! A WebSocket client for capture tests that masks frames as a browser does.
 
 use std::net::SocketAddr;
 
@@ -20,10 +17,7 @@ pub struct TestClient {
 }
 
 impl TestClient {
-    /// Connects and completes the opening handshake.
-    ///
-    /// The response head is returned rather than asserted on, so a test can also
-    /// check the paths that are refused.
+    /// Connects and returns the handshake response head, refused or not.
     pub async fn connect(address: SocketAddr, path: &str, origin: Option<&str>) -> (Self, String) {
         let mut stream = TcpStream::connect(address)
             .await
@@ -61,10 +55,7 @@ impl TestClient {
         self.stream.flush().await.expect("the frame is flushed");
     }
 
-    /// Reads one text message.
-    ///
-    /// Returns `None` when the connection is closed or broken, which is what a
-    /// refusal looks like from this side.
+    /// Reads one text message, or `None` once the connection is closed.
     pub async fn receive(&mut self) -> Option<String> {
         let mut header = [0_u8; 2];
 

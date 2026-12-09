@@ -1,9 +1,5 @@
-//! Describing what a presentation offers before any of it is downloaded.
-//!
-//! A capture reports one URL, but a presentation usually carries several
-//! qualities and tracks, and the browser extension cannot know which one the
-//! user wants. Inspection reads the entry manifest so the user can choose
-//! before media playlists are fetched.
+//! The qualities and tracks a presentation offers, read from its manifest
+//! before anything is downloaded.
 
 use std::cmp::Reverse;
 use std::str;
@@ -22,7 +18,6 @@ use crate::plan::{
 };
 use crate::selection::{dash_selection, hls_selection, hls_selection_with_audio};
 
-/// Most variants returned by one inspection.
 const MAX_DESCRIBED_VARIANTS: usize = 24;
 
 #[derive(Debug, Clone)]
@@ -82,11 +77,7 @@ impl PresentationTrack {
         &self.url
     }
 
-    /// The name the track is published under, when one is known.
-    ///
-    /// Always taken from the presentation rather than from the track's own
-    /// playlist: a variant playlist is frequently called `index.m3u8`, and
-    /// naming the download after it would lose the name of what was downloaded.
+    /// The name the track is published under, taken from the presentation.
     #[must_use]
     pub fn filename(&self) -> Option<&str> {
         self.filename.as_deref()
@@ -133,8 +124,7 @@ impl PresentationTrack {
 pub enum TrackSize {
     /// Every part declares its length, so the total is exactly known.
     Exact(u64),
-    /// Derived from the declared bitrate and duration, so it is only as good as
-    /// those two numbers.
+    /// Derived from the declared bitrate and duration.
     Estimated(u64),
     /// Neither the manifest nor the parts say.
     Unknown,
@@ -149,16 +139,15 @@ impl TrackSize {
         }
     }
 
-    /// Whether the byte count is exact rather than estimated.
+    /// Whether the byte count is exact.
     #[must_use]
     pub const fn is_exact(self) -> bool {
         matches!(self, Self::Exact(_))
     }
 }
 
-/// Nothing is downloaded: the manifest is read, and each variant's playlist is
-/// read to report its duration and size. A presentation whose entry point is
-/// already one media playlist has exactly one track.
+/// Reads the manifest and each variant's playlist for duration and size. A
+/// media playlist entry point is one track.
 pub async fn inspect(
     client: &HttpClient,
     request: &RequestContext,
@@ -206,9 +195,7 @@ pub async fn inspect(
             }
 
             for rendition in master.renditions() {
-                // Muxed renditions have no playlist of their own: their audio is
-                // inside the variants, and subtitles are not media Gunda can
-                // publish.
+                // Muxed renditions live inside the variants; subtitles are skipped.
                 if !rendition.kind().eq_ignore_ascii_case("AUDIO") {
                     continue;
                 }
@@ -506,14 +493,11 @@ fn dash_audio_label(set: &dash::AdaptationSet, representation: &dash::Representa
     }
 }
 
-/// The playlist has already been parsed by the caller, so it is planned from
-/// that rather than read a second time.
+/// Plans a playlist the caller has already parsed.
 fn described_playlist(base: &Url, playlist: &Playlist) -> PresentationTrack {
     match plan_hls(base, playlist) {
         Ok(HlsOutcome::Ready(plan)) => track_from_plan(base, base, &plan),
-        // The playlist is still one selectable track: a plan that refused it
-        // reports its reason when the track is actually downloaded, and hiding
-        // the option would leave the user with nothing to choose.
+        // A refused plan reports its reason when the track is downloaded.
         _ => PresentationTrack {
             label: kind_label(TrackKind::Unknown).to_owned(),
             group: None,
@@ -559,9 +543,7 @@ fn size_of(plan: &TrackPlan, bandwidth: Option<u64>, duration_millis: Option<u64
     }
 
     match (bandwidth, duration_millis) {
-        // Bits per second and milliseconds give bytes at 8000 bits per
-        // millisecond, which is the same as the declared average bitrate over
-        // the declared duration.
+        // bits/s * ms / 8000 = bytes.
         (Some(bandwidth), Some(duration)) => {
             TrackSize::Estimated(bandwidth.saturating_mul(duration) / 8000)
         }

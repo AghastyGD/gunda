@@ -639,6 +639,152 @@ test('a captured resource carries the session headers the browser sent', async (
   ]);
 });
 
+test('a source report carries what the tab sends to each media site', async () => {
+  const { socket, send, triggerRequest } = await connected({ features: SESSION_FEATURES });
+  triggerRequest({
+    tabId: 3,
+    url: 'https://cdn.example.com/1/360.mp4',
+    requestHeaders: [
+      { name: 'Cookie', value: 'cdn=1' },
+      { name: 'User-Agent', value: 'Browser/1.0' },
+      { name: 'Referer', value: 'https://player.example.com/' },
+    ],
+  });
+
+  await send(
+    {
+      kind: 'source',
+      source_url: 'https://player.example.com/video/1/',
+      document: {
+        sources: [
+          { src: 'https://cdn.example.com/1/360.mp4', quality: '360p' },
+          { src: 'https://cdn.example.com/1/1080.mp4', quality: '1080p' },
+        ],
+      },
+    },
+    {
+      tab: { id: 3, url: 'https://site.example.com/watch/1.html', title: 'A video' },
+      url: 'https://player.example.com/video/1/',
+    },
+  );
+  await settle();
+
+  const source = socket.sent
+    .map((entry) => JSON.parse(entry))
+    .find((entry) => entry.kind === 'source');
+  assert.deepEqual(source.headers, [
+    {
+      origin: 'https://cdn.example.com',
+      headers: [
+        { name: 'cookie', value: 'cdn=1' },
+        { name: 'user-agent', value: 'Browser/1.0' },
+        { name: 'referer', value: 'https://player.example.com/' },
+      ],
+    },
+  ]);
+});
+
+test('media a page names before loading it gets the page session', async () => {
+  const { socket, send, triggerRequest } = await connected({ features: SESSION_FEATURES });
+  triggerRequest({
+    tabId: 3,
+    url: 'https://tube.example.com/videos/1/',
+    requestHeaders: [
+      { name: 'Cookie', value: 'site=1' },
+      { name: 'User-Agent', value: 'Browser/1.0' },
+    ],
+  });
+
+  await send(
+    { kind: 'candidate', url: 'https://tube.example.com/get_file/1/a/1.mp4' },
+    {
+      tab: { id: 3, url: 'https://tube.example.com/videos/1/', title: 'A video' },
+      url: 'https://tube.example.com/videos/1/#player',
+    },
+  );
+  await settle();
+
+  const candidate = socket.sent
+    .map((entry) => JSON.parse(entry))
+    .find((entry) => entry.kind === 'candidate');
+  assert.deepEqual(candidate.headers, [
+    { name: 'cookie', value: 'site=1' },
+    { name: 'user-agent', value: 'Browser/1.0' },
+    { name: 'referer', value: 'https://tube.example.com/videos/1/' },
+  ]);
+});
+
+test('pieces of one file are reported once without a size', async () => {
+  const { socket, triggerResponse } = await connected();
+
+  for (const [start, end] of [
+    [0, 999],
+    [1000, 1999],
+  ]) {
+    triggerResponse({
+      tabId: 3,
+      url: `https://cdn.example.com/clip.mp4?sig=a%2Bb&bytestart=${start}&byteend=${end}`,
+      type: 'xmlhttprequest',
+      statusCode: 200,
+      responseHeaders: [
+        { name: 'content-type', value: 'video/mp4' },
+        { name: 'content-length', value: '1000' },
+      ],
+    });
+  }
+  await settle();
+
+  const candidates = socket.sent
+    .map((entry) => JSON.parse(entry))
+    .filter((entry) => entry.kind === 'candidate');
+  assert.equal(candidates.length, 1);
+  assert.equal(
+    candidates[0].url,
+    'https://cdn.example.com/clip.mp4?sig=a%2Bb&bytestart=0&byteend=999',
+  );
+  assert.equal(candidates[0].size_bytes, null);
+});
+
+test('a partial response is reported with the size of the whole file', async () => {
+  const { socket, triggerResponse } = await connected();
+
+  triggerResponse({
+    tabId: 3,
+    url: 'https://cdn.example.com/movie.mp4',
+    type: 'media',
+    statusCode: 206,
+    responseHeaders: [
+      { name: 'content-type', value: 'video/mp4' },
+      { name: 'content-range', value: 'bytes 0-1023/52428800' },
+      { name: 'content-length', value: '1024' },
+    ],
+  });
+  await settle();
+
+  const candidate = socket.sent
+    .map((entry) => JSON.parse(entry))
+    .find((entry) => entry.kind === 'candidate');
+  assert.ok(candidate);
+  assert.equal(candidate.size_bytes, 52428800);
+});
+
+test('a stream segment is not reported', async () => {
+  const { socket, triggerResponse } = await connected();
+
+  triggerResponse({
+    tabId: 3,
+    url: 'https://cdn.example.com/video/chunk-12.m4s',
+    type: 'xmlhttprequest',
+    statusCode: 200,
+    responseHeaders: [{ name: 'content-type', value: 'video/iso.segment' }],
+  });
+  await settle();
+
+  assert.ok(
+    !socket.sent.map((entry) => JSON.parse(entry)).some((entry) => entry.kind === 'candidate'),
+  );
+});
+
 test('session headers are never queued into browser storage', async () => {
   const harness = install();
   harness.triggerRequest(SESSION_REQUEST);

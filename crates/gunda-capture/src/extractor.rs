@@ -1,10 +1,7 @@
-//! Bounded extraction of media presentations from captured page JSON.
-//!
-//! Site adapters only recognise the shape a site uses to describe media. URL
-//! validation, variant limits, ordering, and candidate creation stay in the
-//! daemon so browser-side code cannot inject unvalidated downloads.
+//! Bounded extraction of media presentations from captured page JSON. URLs
+//! found here are validated by the daemon like any other report.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 use std::rc::Rc;
 
 use serde::{Deserialize, Serialize};
@@ -13,25 +10,18 @@ use url::Url;
 
 use crate::protocol::Refusal;
 
-/// Largest source value depth inspected by one extraction.
 const MAX_DEPTH: usize = 32;
 
-/// Largest source value count inspected by one extraction.
 const MAX_NODES: usize = 200_000;
 
-/// Largest number of presentations returned by one source.
 const MAX_PRESENTATIONS: usize = 16;
 
-/// Largest number of progressive variants retained for one presentation.
 pub(crate) const MAX_VARIANTS: usize = 24;
 
-/// Largest media URL accepted from a source.
 const MAX_URL_BYTES: usize = 8 * 1024;
 
-/// Largest title retained for one presentation.
 const MAX_TITLE_CHARS: usize = 200;
 
-/// Largest site media identifier retained for one presentation.
 const MAX_MEDIA_ID_BYTES: usize = 64;
 
 const MAX_SAVED_TEXT_BYTES: usize = 256;
@@ -190,10 +180,6 @@ impl ExtractedPresentation {
 }
 
 /// Extracts supported presentations from one bounded JSON response.
-///
-/// # Errors
-///
-/// Returns [`Refusal::UnsupportedMedia`] when the document contains no media.
 pub fn extract(
     page_url: &Url,
     source_url: &Url,
@@ -419,9 +405,7 @@ impl<'a> Collector<'a> {
     }
 
     /// Reads a post's `reddit_video`, whose playlists carry the only audio.
-    ///
-    /// The video is read from the post so a preview clip under the same post
-    /// cannot stand in for it, and its `fallback_url` is a silent file.
+    /// Its `fallback_url` is silent, and preview clips are skipped.
     fn consider_reddit(&mut self, object: &Map<String, Value>) {
         if !reddit_post(object) {
             return;
@@ -517,6 +501,23 @@ impl<'a> Collector<'a> {
             "src",
         ] {
             add_variant(&mut variants, object.get(name), None, object);
+        }
+
+        // KVS players list their other qualities as `video_alt_url`,
+        // `video_alt_url2` and so on, each labelled by a `_text` field.
+        for (name, url) in object {
+            let alternate = name
+                .strip_prefix("video_alt_url")
+                .is_some_and(|rest| rest.bytes().all(|byte| byte.is_ascii_digit()));
+            if name == "video_url" || alternate {
+                let label = object.get(&format!("{name}_text")).and_then(Value::as_str);
+                if let Some(variant) = media_variant(Some(url), None, &Map::new()) {
+                    variants.push(match label {
+                        Some(label) => variant.labelled(label),
+                        None => variant,
+                    });
+                }
+            }
         }
 
         for name in [
@@ -646,8 +647,7 @@ impl<'a> Collector<'a> {
         );
         let mut presentations = self.presentations;
 
-        // Loose media URLs from different posts must not become qualities of
-        // one presentation, so social sites group them by post or keep them apart.
+        // Loose media URLs from different posts are not qualities of one video.
         if presentations.is_empty() {
             for (context, variant) in self.fallback_variants {
                 let key = match (&context.media_key, social) {
@@ -673,6 +673,25 @@ impl<'a> Collector<'a> {
             .into_values()
             .filter_map(PresentationBuilder::finish)
             .collect::<Vec<_>>();
+
+        // Each entry of a quality list is also visited on its own.
+        let listed = presentations
+            .iter()
+            .filter(|presentation| presentation.variants.len() > 1)
+            .flat_map(|presentation| {
+                presentation
+                    .variants
+                    .iter()
+                    .map(|variant| variant.url.clone())
+            })
+            .collect::<HashSet<_>>();
+        presentations.retain(|presentation| {
+            presentation.variants.len() > 1
+                || presentation
+                    .variants
+                    .iter()
+                    .all(|variant| !listed.contains(&variant.url))
+        });
 
         presentations.sort_by(|left, right| {
             right
@@ -730,6 +749,7 @@ impl PresentationBuilder {
         self.variants.sort_by(|left, right| {
             variant_area(right)
                 .cmp(&variant_area(left))
+                .then_with(|| right.height.cmp(&left.height))
                 .then_with(|| right.rank.cmp(&left.rank))
                 .then_with(|| right.bitrate.cmp(&left.bitrate))
                 .then_with(|| left.url.as_str().cmp(right.url.as_str()))
@@ -747,6 +767,12 @@ impl PresentationBuilder {
 }
 
 impl MediaVariant {
+    fn labelled(mut self, label: &str) -> Self {
+        self.height = self.height.or_else(|| label_height(label));
+        self.label = Some(label.to_owned());
+        self
+    }
+
     fn enrich(&mut self, other: Self) {
         self.content_type = other.content_type.or(self.content_type.take());
         self.width = other.width.or(self.width);
@@ -767,8 +793,8 @@ fn add_labeled_variant(
     label: &str,
     rank: u8,
 ) {
-    if let Some(mut variant) = media_variant(url, content_type, metadata) {
-        variant.label = Some(label.to_owned());
+    if let Some(variant) = media_variant(url, content_type, metadata) {
+        let mut variant = variant.labelled(label);
         variant.rank = rank;
         variants.push(variant);
     }
@@ -806,8 +832,9 @@ fn media_variant(
     }
     let codecs = string_field(metadata, &["codecs"])
         .or_else(|| content_type.as_deref().and_then(codecs_from_mime));
+    let label = string_field(metadata, &["quality_label", "quality"]);
 
-    Some(MediaVariant {
+    let variant = MediaVariant {
         url,
         content_type,
         width: integer_field(metadata, &["width", "config_width"])
@@ -817,9 +844,22 @@ fn media_variant(
         bitrate: integer_field(metadata, &["bitrate", "bit_rate", "bandwidth"]),
         size: integer_field(metadata, &["contentLength", "filesize", "filesize_approx"]),
         codecs,
-        label: string_field(metadata, &["quality_label", "quality"]),
+        label: None,
         rank: 0,
+    };
+    Some(match label {
+        Some(label) => variant.labelled(&label),
+        None => variant,
     })
+}
+
+// Players name qualities like "1080p" or "720p HD".
+fn label_height(label: &str) -> Option<u32> {
+    let digits = label.split_whitespace().next()?.strip_suffix(['p', 'P'])?;
+    digits
+        .parse::<u32>()
+        .ok()
+        .filter(|height| (100..=10_000).contains(height))
 }
 
 fn media_url_variant(raw: &str) -> Option<MediaVariant> {
@@ -1471,6 +1511,61 @@ mod tests {
             presentations[0].variants()[0].resolution(),
             Some((1920, 1080))
         );
+    }
+
+    #[test]
+    fn every_quality_of_a_kvs_player_is_one_video() {
+        let presentations = extract(
+            &page("https://tube.example/videos/1/title/"),
+            &page("https://tube.example/videos/1/title/"),
+            &json!({
+                "video_id": "1",
+                "video_url": "https://tube.example/get_file/8/aa/1/1.mp4/?v-acctoken=t1",
+                "video_url_text": "480p",
+                "video_alt_url": "https://tube.example/get_file/8/bb/1/1_720p.mp4/?v-acctoken=t2",
+                "video_alt_url_text": "720p HD",
+                "video_alt_url2": "https://tube.example/get_file/8/cc/1/1_1080p.mp4/?v-acctoken=t3",
+                "video_alt_url2_text": "1080p FHD",
+                "preview_url": "https://tube.example/contents/1/preview.jpg"
+            }),
+        )
+        .expect("KVS qualities are extracted");
+
+        assert_eq!(presentations.len(), 1);
+        let labels = presentations[0]
+            .variants()
+            .iter()
+            .map(MediaVariant::label)
+            .collect::<Vec<_>>();
+        assert_eq!(labels, ["1080p FHD", "720p HD", "480p"]);
+        assert_eq!(
+            presentations[0].url().as_str(),
+            "https://tube.example/get_file/8/cc/1/1_1080p.mp4/?v-acctoken=t3"
+        );
+    }
+
+    #[test]
+    fn a_labelled_source_list_is_one_video_ordered_by_height() {
+        let presentations = extract(
+            &page("https://site.example/watch/1.html"),
+            &page("https://player.example/video/1/"),
+            &json!({
+                "sources": [
+                    {"src": "https://cdn.example/1/360.mp4", "mimeType": "video/mp4", "quality": "360p"},
+                    {"src": "https://cdn.example/1/1080.mp4", "mimeType": "video/mp4", "quality": "1080p Full HD"},
+                    {"src": "https://cdn.example/1/720.mp4", "mimeType": "video/mp4", "quality": "720p HD"}
+                ]
+            }),
+        )
+        .expect("listed sources are extracted");
+
+        assert_eq!(presentations.len(), 1);
+        let heights = presentations[0]
+            .variants()
+            .iter()
+            .map(|variant| variant.height)
+            .collect::<Vec<_>>();
+        assert_eq!(heights, [Some(1080), Some(720), Some(360)]);
     }
 
     #[test]

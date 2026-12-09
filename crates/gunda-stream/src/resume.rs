@@ -16,12 +16,8 @@ pub const FINGERPRINT_LEN: usize = 16;
 pub struct PlanFingerprint([u8; FINGERPRINT_LEN]);
 
 impl PlanFingerprint {
-    /// Hashes the plan structure while ignoring rotating signature parameters.
-    ///
-    /// Signed segment URLs commonly rotate `token`, `sig`, `expires`, and
-    /// cloud-provider signature parameters between attempts while addressing
-    /// the same resource. Other query parameters stay part of the identity, so
-    /// a query that names a different segment is refused rather than resumed.
+    /// Hashes the plan structure, ignoring signature parameters such as `token`,
+    /// `sig` and `expires` that rotate between attempts.
     #[must_use]
     pub fn of(plan: &TrackPlan, manifest: &Url) -> Self {
         let mut hash = Fnv128::new();

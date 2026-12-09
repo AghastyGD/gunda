@@ -1,20 +1,10 @@
-//! A bounded XML reader for MPEG-DASH manifests.
-//!
-//! This deliberately implements only what an MPD needs: elements, attributes
-//! (single or double quoted), text, CDATA, comments, the XML prolog, and
-//! character references. It resolves no namespaces (prefixes are stripped and
-//! only local names are matched), expands no DTD entities, and validates no
-//! schema. A manifest that needs more than this is rejected rather than
-//! partially understood.
-//!
-//! Depth and node count are capped so a hostile manifest cannot exhaust memory.
+//! A bounded XML reader for MPEG-DASH manifests. Namespace prefixes are
+//! stripped and DTD entities are not expanded.
 
 use crate::error::ManifestError;
 
-/// Maximum element nesting accepted from a manifest.
 const MAX_DEPTH: usize = 64;
 
-/// Maximum element count accepted from a manifest.
 const MAX_NODES: usize = 100_000;
 
 /// One parsed element.

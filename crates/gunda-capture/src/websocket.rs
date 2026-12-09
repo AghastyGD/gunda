@@ -1,14 +1,5 @@
-//! A minimal server-side WebSocket implementation.
-//!
-//! Only the subset the capture channel needs is implemented: the RFC 6455
-//! opening handshake, text messages (fragmented or not), ping/pong, and close.
-//! Binary messages and protocol extensions are refused rather than ignored,
-//! because a capture client never sends them and dropping what we do not
-//! understand is worse than failing the connection.
-//!
-//! A full WebSocket library would be a large dependency tree for a loopback
-//! channel with exactly one client type, so this is deliberately small and
-//! tested against the handshake example in RFC 6455 section 1.3.
+//! The server side of RFC 6455 the capture channel uses: the opening
+//! handshake, text messages, ping/pong and close.
 
 use std::error::Error;
 use std::fmt;
@@ -22,13 +13,8 @@ use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 /// The `Sec-WebSocket-Accept` GUID from RFC 6455 section 4.2.2.
 const HANDSHAKE_GUID: &str = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11";
 
-/// Largest request head accepted, in bytes.
 const MAX_HANDSHAKE_BYTES: usize = 16 * 1024;
 
-/// Largest complete message accepted, in bytes.
-///
-/// The channel carries a handful of short JSON objects, so this is generous
-/// while still bounding what one connection can make the process allocate.
 pub const MAX_MESSAGE_BYTES: usize = 2 * 1024 * 1024;
 
 /// Frame opcodes from RFC 6455 section 5.2.
@@ -71,9 +57,6 @@ impl fmt::Display for WebSocketError {
 impl Error for WebSocketError {}
 
 /// The opening handshake of an accepted connection.
-///
-/// The request path and origin are kept so the caller can decide what
-/// connections to serve and reject.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Handshake {
     path: String,
@@ -105,9 +88,6 @@ pub fn accept_key(key: &str) -> String {
 }
 
 /// A WebSocket connection over an unencrypted stream.
-///
-/// The transport is a `tokio` stream rather than a `TcpStream` so the same
-/// code can be driven over an in-memory pipe in tests.
 pub struct WebSocket<S> {
     stream: S,
 }
@@ -116,7 +96,6 @@ impl<S> WebSocket<S>
 where
     S: AsyncRead + AsyncWrite + Unpin,
 {
-    /// Wraps an accepted stream.
     #[must_use]
     pub fn new(stream: S) -> Self {
         Self { stream }
@@ -177,10 +156,7 @@ where
                         return decode(message);
                     }
                 }
-                // Binary messages, reserved opcodes, and unknown opcodes are all
-                // refused: this channel is text-only by construction, and
-                // dropping a frame we do not understand would be worse than
-                // ending the connection.
+                // The extension only sends text; anything else ends the connection.
                 _ => return Err(WebSocketError::Protocol),
             }
         }
@@ -200,10 +176,7 @@ where
         self.write_frame(OP_CLOSE, &[]).await
     }
 
-    /// Reads the request head, up to the terminating blank line.
-    ///
-    /// The head is read one byte at a time so that whatever the client sent
-    /// after it stays in the transport for the frame decoder.
+    /// Reads the request head byte by byte, leaving any frames that follow it.
     async fn read_head(&mut self) -> Result<String, WebSocketError> {
         let mut head = Vec::new();
         let mut byte = [0_u8; 1];
@@ -509,8 +482,7 @@ mod tests {
         frame
     }
 
-    /// Reads a handshake response, one byte at a time so that nothing that
-    /// follows it on the wire is swallowed.
+    /// Reads a handshake response byte by byte, leaving any frames that follow it.
     async fn read_response_head(client: &mut DuplexStream) -> String {
         let mut head = Vec::new();
         let mut byte = [0_u8; 1];

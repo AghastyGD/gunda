@@ -81,7 +81,7 @@ impl From<HttpError> for PartialDownloadError {
 /// A fully received body stored in a partial file.
 ///
 /// This is not a finalized destination or a completed download job.
-/// It intentionally does not implement Debug.
+/// It does not implement Debug.
 pub struct PartialDownload {
     id: DownloadId,
     path: PathBuf,
@@ -114,17 +114,10 @@ impl PartialDownload {
         path_matches_identity(&self.path, &self.identity).await
     }
 
-    /// Adopts a staging file that another engine wrote.
+    /// Adopts a staging file that another engine wrote, for `finalize_download`.
     ///
-    /// Protocol engines stage their own output, but publication must still go
-    /// through the single validated filename and conflict-handling path in
-    /// `finalize_download`, which only accepts a `PartialDownload`. Adoption
-    /// verifies that the file is a regular file of exactly `written_bytes`
-    /// length and records its identity, so a file swapped underneath the caller
-    /// is rejected at publication time.
-    ///
-    /// The path is derived from the download identifier, never from remote
-    /// input, and an existing file is never replaced.
+    /// The file must be a regular file of exactly `written_bytes`; its identity
+    /// is recorded, and a file swapped before publication is rejected.
     pub async fn adopt(
         id: DownloadId,
         directory: &Path,
@@ -177,11 +170,11 @@ pub fn partial_path(directory: &Path, id: DownloadId) -> PathBuf {
     directory.join(format!(".gunda-{}.part", id.value()))
 }
 
-/// Downlaods a full HTTP response into an exclusively created partial file.
+/// Downloads a full HTTP response into an exclusively created partial file.
 ///
 /// The directory must already exist and be controlled by the application/user.
 /// Existing paths are never overwritten. Failures preserve any partial file
-/// already created; this function does not implement cleanup or resume
+/// already created.
 ///
 /// Success requires a valid HTTP EOF, completed writes, and successful file
 /// synchronization. It does not rename the file or update persistent job state.

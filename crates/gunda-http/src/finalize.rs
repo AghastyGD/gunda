@@ -40,7 +40,7 @@ impl Error for FinalizeError {}
 
 /// An unsuccessful finalization retains ownership of the partial result.
 ///
-/// Debug intentionally excludes paths and response metadata.
+/// Debug excludes paths and response metadata.
 pub struct FinalizeFailure {
     partial: PartialDownload,
     error: FinalizeError,
@@ -106,8 +106,7 @@ impl FinalizedDownload {
 /// The destination directory must be the same path used for staging and must
 /// not be modified by untrusted processes during this operation.
 ///
-/// No database state is changed. Directory synchronization and crash recovery
-/// are not implemented here.
+/// No database state is changed, and the directory is not synchronized.
 pub async fn finalize_download(
     partial: PartialDownload,
     destination: &DownloadDestination,

@@ -599,6 +599,90 @@ async fn player_button_starts_a_named_download_and_reports_its_status() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn pieces_of_a_picture_file_and_a_sound_file_download_as_one_video() {
+    let directory = tempdir().unwrap();
+    let video = [fragmented_track(b"vide"), fragment(&[0xa1; 6])].concat();
+    let audio = [fragmented_track(b"soun"), fragment(&[0xb1; 6])].concat();
+    let address = media_server(vec![("/clip/v.mp4", video), ("/clip/a.mp4", audio)]).await;
+    let daemon = tokio::spawn(gundad::run(directory.path().to_path_buf()));
+    let endpoint = wait_for_endpoint(directory.path()).await;
+    let token = load_token(&directory.path().join("gundad-token"))
+        .unwrap()
+        .unwrap();
+    let (mut client, initial) = connect(&endpoint, token.as_str()).await.unwrap();
+    let capture = initial.capture.expect("capture starts with the daemon");
+    let mut extension = TestClient::connect(capture_address(&capture.endpoint), "/capture", None)
+        .await
+        .0;
+    extension
+        .send(&format!(
+            r#"{{"kind":"hello","version":3,"token":"{}","agent":"gundad-test"}}"#,
+            capture.token
+        ))
+        .await;
+    extension.receive().await.unwrap();
+    // A player that fetches each track in byte pieces, both typed as video.
+    for path in ["/clip/v.mp4", "/clip/a.mp4"] {
+        extension
+            .send(&format!(
+                r#"{{"kind":"candidate","url":"http://{address}{path}?bytestart=0&byteend=99","content_type":"video/mp4","page_url":"https://example.test/post","page_title":"A split video"}}"#
+            ))
+            .await;
+        assert!(
+            extension
+                .receive()
+                .await
+                .unwrap()
+                .contains(r#""kind":"accepted""#)
+        );
+    }
+
+    wait_for_capture(&mut client).await;
+    extension
+        .send(r#"{"kind":"list_formats","page_url":"https://example.test/post"}"#)
+        .await;
+    let formats: serde_json::Value =
+        serde_json::from_str(&extension.receive().await.unwrap()).unwrap();
+    let offered = formats["formats"].as_array().expect("formats are listed");
+    assert_eq!(offered.len(), 1);
+    assert_eq!(offered[0]["label"], "720p");
+    let format = offered[0]["format"].as_str().unwrap();
+    assert!(format.starts_with("tracks:"));
+
+    let download = serde_json::json!({
+        "kind": "download_page",
+        "page_url": "https://example.test/post",
+        "capture_id": formats["capture_id"],
+        "format": format,
+        "directory": directory.path().to_string_lossy(),
+    });
+    extension.send(&download.to_string()).await;
+    assert!(
+        extension
+            .receive()
+            .await
+            .unwrap()
+            .contains(r#""kind":"download_queued""#)
+    );
+
+    let completed = wait_for_completed(&mut client).await;
+    let output = completed
+        .jobs
+        .iter()
+        .find(|job| job.state == "completed")
+        .and_then(|job| job.output.as_ref())
+        .expect("the video is published")
+        .to_path()
+        .unwrap();
+    let bytes = std::fs::read(output).unwrap();
+    let contains = |needle: &[u8]| bytes.windows(needle.len()).any(|window| window == needle);
+    assert!(contains(&[0xa1; 6]));
+    assert!(contains(&[0xb1; 6]));
+    assert!(contains(b"soun"));
+    daemon.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn connected_clients_share_a_job_and_disconnect_does_not_cancel_it() {
     let directory = tempdir().unwrap();
     let (address, server) = slow_server().await;
@@ -954,6 +1038,144 @@ async fn playlist_server(master: &'static str) -> (url::Url, tokio::task::JoinHa
             .unwrap();
     });
     (base, server)
+}
+
+/// Serves each body whole, to any number of requests.
+async fn media_server(routes: Vec<(&'static str, Vec<u8>)>) -> std::net::SocketAddr {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    tokio::spawn(async move {
+        while let Ok((mut socket, _)) = listener.accept().await {
+            let routes = routes.clone();
+            tokio::spawn(async move {
+                let request = read_request(&mut socket).await;
+                let path = request
+                    .split_whitespace()
+                    .nth(1)
+                    .and_then(|target| target.split('?').next())
+                    .unwrap_or("/");
+                let Some((_, body)) = routes.iter().find(|(route, _)| *route == path) else {
+                    let _ = socket
+                        .write_all(b"HTTP/1.1 404 Not Found\r\ncontent-length: 0\r\nconnection: close\r\n\r\n")
+                        .await;
+                    return;
+                };
+                let head = format!(
+                    "HTTP/1.1 200 OK\r\ncontent-length: {}\r\ncontent-type: video/mp4\r\nconnection: close\r\n\r\n",
+                    body.len()
+                );
+                let _ = socket.write_all(head.as_bytes()).await;
+                if !request.starts_with("HEAD ") {
+                    let _ = socket.write_all(body).await;
+                }
+            });
+        }
+    });
+    address
+}
+
+fn mp4_box(kind: &[u8; 4], body: &[u8]) -> Vec<u8> {
+    let mut out = u32::try_from(body.len() + 8)
+        .unwrap()
+        .to_be_bytes()
+        .to_vec();
+    out.extend_from_slice(kind);
+    out.extend_from_slice(body);
+    out
+}
+
+fn mp4_full_box(kind: &[u8; 4], flags: u32, body: &[u8]) -> Vec<u8> {
+    let mut payload = flags.to_be_bytes().to_vec();
+    payload[0] = 0;
+    payload.extend_from_slice(body);
+    mp4_box(kind, &payload)
+}
+
+/// The head of a fragmented file that carries one 1280x720 picture or sound track.
+fn fragmented_track(handler: &[u8; 4]) -> Vec<u8> {
+    let (media_header, entry) = if handler == b"vide" {
+        (
+            mp4_full_box(b"vmhd", 1, &[0; 8]),
+            mp4_box(b"avc1", &[0; 78]),
+        )
+    } else {
+        (
+            mp4_full_box(b"smhd", 0, &[0; 4]),
+            mp4_box(b"mp4a", &[0; 28]),
+        )
+    };
+    let mut stsd = 1_u32.to_be_bytes().to_vec();
+    stsd.splice(0..0, [0; 4]);
+    stsd.extend_from_slice(&entry);
+    let stbl = [
+        mp4_box(b"stsd", &stsd),
+        mp4_full_box(b"stts", 0, &[0; 4]),
+        mp4_full_box(b"stsc", 0, &[0; 4]),
+    ]
+    .concat();
+    let minf = [
+        media_header,
+        mp4_box(
+            b"dinf",
+            &mp4_full_box(b"dref", 0, &[0, 0, 0, 1, 0, 0, 0, 1]),
+        ),
+        mp4_box(b"stbl", &stbl),
+    ]
+    .concat();
+
+    let mut tkhd = vec![0_u8; 80];
+    tkhd[8..12].copy_from_slice(&1_u32.to_be_bytes());
+    if handler == b"vide" {
+        tkhd[72..76].copy_from_slice(&(1280_u32 << 16).to_be_bytes());
+        tkhd[76..80].copy_from_slice(&(720_u32 << 16).to_be_bytes());
+    }
+    let mut mdhd = vec![0_u8; 20];
+    mdhd[8..12].copy_from_slice(&1000_u32.to_be_bytes());
+    let mut hdlr = vec![0_u8; 4];
+    hdlr.extend_from_slice(handler);
+    hdlr.extend_from_slice(&[0; 13]);
+    let mdia = [
+        mp4_full_box(b"mdhd", 0, &mdhd),
+        mp4_full_box(b"hdlr", 0, &hdlr),
+        mp4_box(b"minf", &minf),
+    ]
+    .concat();
+    let trak = [mp4_full_box(b"tkhd", 7, &tkhd), mp4_box(b"mdia", &mdia)].concat();
+    let trex = [1_u32, 1, 0, 0, 0]
+        .iter()
+        .flat_map(|value| value.to_be_bytes())
+        .collect::<Vec<_>>();
+    let moov = [
+        mp4_box(b"trak", &trak),
+        mp4_box(b"mvex", &mp4_full_box(b"trex", 0, &trex)),
+    ]
+    .concat();
+
+    [
+        mp4_box(b"ftyp", b"iso5\x00\x00\x02\x00iso5iso6mp41"),
+        mp4_box(b"moov", &moov),
+    ]
+    .concat()
+}
+
+/// One fragment holding a single sample.
+fn fragment(sample: &[u8]) -> Vec<u8> {
+    let describe = |data_offset: i32| {
+        let mut run = 1_u32.to_be_bytes().to_vec();
+        run.extend_from_slice(&data_offset.to_be_bytes());
+        run.extend_from_slice(&1000_u32.to_be_bytes());
+        run.extend_from_slice(&u32::try_from(sample.len()).unwrap().to_be_bytes());
+        run.extend_from_slice(&0x0200_0000_u32.to_be_bytes());
+        let traf = [
+            mp4_full_box(b"tfhd", 0x02_0000, &1_u32.to_be_bytes()),
+            mp4_full_box(b"tfdt", 0, &0_u32.to_be_bytes()),
+            mp4_full_box(b"trun", 0x0001 | 0x0100 | 0x0200 | 0x0400, &run),
+        ]
+        .concat();
+        mp4_box(b"moof", &mp4_box(b"traf", &traf))
+    };
+    let offset = i32::try_from(describe(0).len() + 8).unwrap();
+    [describe(offset), mp4_box(b"mdat", sample)].concat()
 }
 
 async fn read_request(socket: &mut tokio::net::TcpStream) -> String {

@@ -170,7 +170,8 @@ impl DownloadRepository for SqliteDownloadRepository {
                 last_failure_kind,
                 last_failure_message,
                 last_failure_retryable,
-                execution_selection
+                execution_selection,
+                companion_url
             FROM downloads
             WHERE id = $1
             "#,
@@ -236,7 +237,8 @@ impl DownloadRepository for SqliteDownloadRepository {
                 last_failure_kind,
                 last_failure_message,
                 last_failure_retryable,
-                execution_selection
+                execution_selection,
+                companion_url
             FROM downloads
             ORDER BY id
             "#,
@@ -415,6 +417,7 @@ struct StoredDownload {
     last_failure_message: Option<String>,
     last_failure_retryable: Option<i64>,
     execution_selection: Option<String>,
+    companion_url: Option<String>,
 }
 
 impl StoredDownload {
@@ -442,6 +445,7 @@ impl StoredDownload {
                 last_failure_message: row.try_get("last_failure_message")?,
                 last_failure_retryable: row.try_get("last_failure_retryable")?,
                 execution_selection: row.try_get("execution_selection")?,
+                companion_url: row.try_get("companion_url")?,
             })
         };
 
@@ -469,9 +473,19 @@ impl StoredDownload {
             .transpose()
             .map_err(|_| invalid_data("stored execution selection is invalid"))?;
 
+        let companion = self
+            .companion_url
+            .as_deref()
+            .map(Url::parse)
+            .transpose()
+            .map_err(|_| invalid_data("stored companion URL is invalid"))?;
+
         let mut request = RequestContext::new(url, headers);
         if let Some(selection) = selection {
             request = request.with_selection(selection);
+        }
+        if let Some(companion) = companion {
+            request = request.with_companion(companion);
         }
 
         Ok(NewDownload::new(
@@ -628,6 +642,15 @@ async fn insert_download(
             .map_err(|_| internal_error("could not store the execution selection"))?;
     }
 
+    if let Some(companion) = download.request().companion() {
+        sqlx::query("UPDATE downloads SET companion_url = $1 WHERE id = $2")
+            .bind(companion.as_str())
+            .bind(id.value())
+            .execute(&mut **transaction)
+            .await
+            .map_err(|_| internal_error("could not store the companion URL"))?;
+    }
+
     Ok(id)
 }
 
@@ -764,11 +787,6 @@ fn ensure_persistable(download: &NewDownload) -> Result<(), RepositoryError> {
         ));
     }
 
-    // A browser-origin download used to be refused here, on the grounds that it
-    // implies the browser's session. It does not: the capture channel carries a
-    // URL, a content type, and a page title, and never a cookie or a request
-    // header. A capture is therefore exactly as sensitive as any other job, and
-    // the page it came from is what makes it useful to keep.
     Ok(())
 }
 

@@ -234,7 +234,7 @@ async fn migrations_from_0002_preserve_jobs_and_execution_metadata() {
             .fetch_all(&pool)
             .await
             .expect("migration bookkeeping must remain readable");
-    assert_eq!(applied_after, vec![1, 2, 3, 4, 5, 6, 7]);
+    assert_eq!(applied_after, vec![1, 2, 3, 4, 5, 6, 7, 8]);
     pool.close().await;
 }
 

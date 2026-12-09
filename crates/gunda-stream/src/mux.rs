@@ -1,26 +1,6 @@
-//! Muxing the separate tracks of one presentation into a single MP4 file.
-//!
-//! Some presentations arrive as two tracks, one carrying the picture and one
-//! carrying the sound. Concatenating them produces nothing a player can use: a
-//! file has to be built that describes both at once. This module does that for
-//! the case Gunda meets.
-//!
-//! A fragmented MP4 input is what MPEG-DASH and HLS with an initialization
-//! segment deliver: an initialization segment followed by one fragment per
-//! media segment. Its sample entry and codec configuration boxes are carried
-//! over untouched, so H.264, HEVC, AV1, VP9, AAC and Opus all travel the same
-//! path.
-//!
-//! HLS without an initialization segment delivers an MPEG-2 transport stream
-//! instead, and a packed-audio rendition can be ADTS-framed AAC. Neither is a
-//! file with a sample table, so those inputs are demuxed first and the sample
-//! entry is built from the codec configuration they carry. Only H.264 and AAC
-//! are read that way, because those are the codecs a transport stream on the
-//! web actually holds.
-//!
-//! The output is a plain MP4 with real sample tables rather than another
-//! fragmented file, because that is what players, editors and system metadata
-//! readers open without a manifest to guide them.
+//! Muxes a picture track and a sound track into one plain (unfragmented) MP4.
+//! Fragmented MP4 sample entries are copied as is; transport streams and ADTS
+//! are demuxed first, for H.264 and AAC only.
 
 use std::cmp::Ordering;
 use std::error::Error;
@@ -36,13 +16,9 @@ use crate::container::{Container, SNIFF_BYTES};
 use crate::sniff;
 use crate::ts::{self, Codec, ElementaryTrack};
 
-/// The largest initialization or fragment box this will read into memory.
-///
-/// Both carry metadata rather than media, so anything larger is a malformed or
-/// hostile file rather than a segment to be handled.
+// Both boxes hold metadata, so a larger one is malformed or hostile.
 const MAX_METADATA_BOX: u64 = 16 * 1024 * 1024;
 
-/// How much of a track is copied at a time.
 const COPY_BUFFER: usize = 256 * 1024;
 
 /// The identity transformation matrix, in the 16.16 and 2.30 fixed point the
@@ -95,12 +71,7 @@ impl Error for MuxError {
     }
 }
 
-/// Muxes a video track and an audio track into one MP4 file.
-///
-/// Each input is read for what its bytes are: a fragmented MP4 is taken as it
-/// stands, a transport stream or an ADTS audio file is demuxed into an
-/// elementary track first. The tracks are written one after the other, which
-/// the sample tables describe exactly. Returns the size of the file written.
+/// Muxes a video track and an audio track into one MP4 file and returns its size.
 pub async fn mux_mp4(video: &Path, audio: &Path, output: &Path) -> Result<u64, MuxError> {
     mux_mp4_with_layout(video, audio, output, false).await
 }
@@ -123,9 +94,7 @@ async fn mux_mp4_with_layout(
 
 /// Reads one input as a track, demuxing it when it is not already ISO media.
 ///
-/// The container is decided by the bytes, not by what the manifest claimed: an
-/// HLS playlist that uses `EXT-X-MAP` is documented as fragmented MP4, but only
-/// the origin's bytes say what it actually served.
+/// The bytes decide the container: a manifest's claim is not checked by the origin.
 async fn read_track(path: &Path, temporary: &mut TemporaryTracks) -> Result<Track, MuxError> {
     let head = read_head(path).await?;
 
@@ -178,20 +147,13 @@ async fn read_head(path: &Path) -> Result<Vec<u8>, MuxError> {
     Ok(head)
 }
 
-/// The elementary files a demuxed input was written to.
-///
-/// They are staging files exactly like the tracks themselves and must not
-/// outlive the mux: whatever happens, they are removed when this is dropped.
+/// The elementary files a demuxed input was written to, removed on drop.
 #[derive(Default)]
 struct TemporaryTracks {
     paths: Vec<PathBuf>,
 }
 
 impl TemporaryTracks {
-    /// Names the elementary file for one input.
-    ///
-    /// It sits next to the input, whose name already identifies the download
-    /// and the track, so two inputs can never ask for the same file.
     fn reserve(&mut self, source: &Path) -> PathBuf {
         let mut name = source.file_name().unwrap_or_default().to_owned();
         name.push(".elementary");
@@ -206,8 +168,7 @@ impl TemporaryTracks {
 impl Drop for TemporaryTracks {
     fn drop(&mut self) {
         for path in &self.paths {
-            // Best effort: a leftover elementary file wastes space, but failing
-            // a completed download over one would be worse.
+            // A leftover file only wastes space; the download has succeeded.
             let _ = fs::remove_file(path);
         }
     }
@@ -264,14 +225,8 @@ impl DemuxedTrack {
         self.duration.saturating_mul(u64::from(timescale)) / u64::from(self.timescale)
     }
 
-    /// Builds the description of a track that was demuxed from an elementary
-    /// stream rather than read from ISO media.
-    ///
-    /// A transport stream and an ADTS file carry no sample entry, no media
-    /// header and no handler, so every box an ISO reader needs is written here
-    /// from the codec configuration the demuxer recovered: the picture size
-    /// from the sequence parameter set, the channel count and sample rate from
-    /// the ADTS header, and the codec configuration in the sample entry.
+    /// Describes a demuxed track, building the boxes an elementary stream lacks
+    /// from the codec configuration the demuxer recovered.
     fn from_elementary(track: ElementaryTrack) -> Result<Self, MuxError> {
         let ElementaryTrack {
             codec,
@@ -573,11 +528,7 @@ impl Header {
     }
 }
 
-/// Reads one box header at `position`.
-///
-/// A box whose size is expressed in 64 bits is refused rather than guessed at:
-/// the segments this muxer meets never use one, and reading the wrong number of
-/// bytes would corrupt the result instead of failing.
+/// Reads one box header at `position`. A 64-bit box size is refused.
 async fn read_header(file: &mut File, position: u64, file_length: u64) -> Result<Header, MuxError> {
     let mut head = [0_u8; 8];
 
@@ -675,7 +626,6 @@ fn find_box<'a>(body: &'a [u8], path: &[&[u8; 4]]) -> Option<&'a [u8]> {
     })
 }
 
-/// Reads everything a track needs in order to be written again.
 fn read_initialization(moov: &[u8], fragments: Fragments) -> Result<DemuxedTrack, MuxError> {
     let missing = || MuxError::Malformed("the initialization segment describes no track");
     let track = find_box(moov, &[b"trak"]).ok_or_else(missing)?;
@@ -735,8 +685,7 @@ struct Fragments {
     samples: Vec<Sample>,
     /// Decode time of the next sample, relative to `origin`.
     decoded: u64,
-    /// The absolute decode time of the first fragment, which the track is
-    /// re-based to so that the file starts where its media does.
+    /// The absolute decode time of the first fragment, which becomes zero.
     origin: Option<u64>,
 }
 
@@ -758,8 +707,7 @@ impl Fragments {
                 .ok_or(MuxError::Malformed("a fragment has no track header"))?,
         )?;
 
-        // Only the first sample entry of the initialization segment is written,
-        // so a fragment that selects another one would be silently wrong.
+        // Only the first sample entry is written.
         if header
             .sample_description_index
             .is_some_and(|index| index != 1)
@@ -785,10 +733,8 @@ impl Fragments {
         Ok(())
     }
 
-    /// Brings the timeline to the absolute decode time a fragment declares.
-    ///
-    /// Sample tables describe durations rather than absolute times, so a gap
-    /// between fragments is carried by the sample before it.
+    /// Brings the timeline to the decode time a fragment declares. Sample tables
+    /// hold durations, so the sample before a gap absorbs it.
     fn align(&mut self, base: u64) -> Result<(), MuxError> {
         let Some(origin) = self.origin else {
             self.origin = Some(base);
@@ -811,8 +757,6 @@ impl Fragments {
 
                 Ok(())
             }
-            // Fragments of one track never overlap; treating them as if they
-            // did would silently drop or duplicate media.
             Ordering::Less => Err(MuxError::Malformed(
                 "two fragments cover the same decode time",
             )),
@@ -1111,10 +1055,7 @@ fn put_duration(
     Ok(())
 }
 
-/// Writes the tracks as one plain MP4.
-///
-/// Each track's samples are written in one run, so a single chunk covers them
-/// and one chunk offset locates them.
+/// Writes the tracks as one plain MP4, one chunk per track.
 async fn write_mp4_layout(
     output: &Path,
     tracks: &[Track],
@@ -1128,9 +1069,7 @@ async fn write_mp4_layout(
         .max()
         .unwrap_or(0);
 
-    // The tables are built before the layout is known, so each chunk offset is
-    // written as a placeholder and filled in once the size of the
-    // initialization data decides where the sample data starts.
+    // Chunk offsets are placeholders until the movie box size is known.
     let ftyp = build_ftyp();
     let payload: u64 = tracks
         .iter()
@@ -1294,9 +1233,6 @@ fn build_moov(
 }
 
 /// Writes the movie header.
-///
-/// Nothing is copied from the inputs: a file that holds tracks from two of them
-/// needs a header of its own, and it is short enough to write by hand.
 fn write_mvhd(
     writer: &mut Writer,
     timescale: u32,
@@ -1411,11 +1347,7 @@ fn write_trak(
     Ok(())
 }
 
-/// Builds the file type of the output.
-///
-/// `isom` is the base brand every reader knows, and the compatible brands name
-/// what the file is made of rather than which codec it happens to hold: a brand
-/// is a claim about the container, not about the samples inside it.
+/// Builds the file type of the output. Brands name the container, not the codecs.
 fn build_ftyp() -> Vec<u8> {
     let mut writer = Writer::default();
     let position = writer.open(b"ftyp");
@@ -1434,10 +1366,7 @@ fn build_ftyp() -> Vec<u8> {
     writer.bytes
 }
 
-/// Builds the time-to-sample table.
-///
-/// One entry per run of equal durations, so a stream whose samples all last the
-/// same is one entry long.
+/// Builds the time-to-sample table, one entry per run of equal durations.
 fn build_stts(samples: &[Sample]) -> Result<Vec<u8>, MuxError> {
     let mut runs: Vec<(u32, u32)> = Vec::new();
 
@@ -1540,9 +1469,6 @@ fn build_stsz(samples: &[Sample]) -> Result<Vec<u8>, MuxError> {
 }
 
 /// Builds the sync sample table, when not every sample is one.
-///
-/// A table that lists every sample says nothing a reader does not already
-/// assume, so it is left out entirely.
 fn build_stss(samples: &[Sample]) -> Result<Option<Vec<u8>>, MuxError> {
     if samples.iter().all(|sample| sample.sync) {
         return Ok(None);
@@ -1570,8 +1496,7 @@ fn build_stss(samples: &[Sample]) -> Result<Option<Vec<u8>>, MuxError> {
     Ok(Some(body))
 }
 
-/// Writes the chunk offset table, leaving the offset for the file layout to
-/// fill in: the initialization data has to be measured first to know it.
+/// Writes the chunk offset table with a placeholder offset.
 fn write_stco(writer: &mut Writer, patch: &mut Vec<usize>, large_offsets: bool) {
     let kind = if large_offsets { b"co64" } else { b"stco" };
     let position = writer.open(kind);
@@ -1586,10 +1511,7 @@ fn write_stco(writer: &mut Writer, patch: &mut Vec<usize>, large_offsets: bool) 
     writer.close(position);
 }
 
-/// Builds a box tree into one buffer.
-///
-/// A box's size can only be known once its contents are written, so a box is
-/// opened before its children and closed after them.
+/// Builds a box tree into one buffer, writing each size once the box is closed.
 #[derive(Default)]
 struct Writer {
     bytes: Vec<u8>,
@@ -1648,8 +1570,7 @@ mod tests {
     /// One sample of a fixture track.
     #[derive(Clone, Copy)]
     struct Spec {
-        /// The byte every byte of the sample's data is set to, so that the
-        /// output can be checked without knowing what the sample is.
+        /// The value of every byte of the sample's data.
         byte: u8,
         size: u32,
         duration: u32,
@@ -1731,9 +1652,7 @@ mod tests {
             .expect_err("muxing must be refused")
     }
 
-    // The fixtures below build the fragmented MP4 that a segmenter produces.
-    // They deliberately know nothing about how the muxer is written: they are
-    // the input a real origin serves, reduced to what the format requires.
+    // Fixtures build fragmented MP4 as a segmenter writes it, independent of the muxer.
 
     /// One complete box, carrying its payload.
     fn full(kind: &[u8; 4], version: u8, flags: u32, body: &[u8]) -> Vec<u8> {

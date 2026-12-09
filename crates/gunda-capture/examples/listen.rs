@@ -1,7 +1,5 @@
-//! Runs the capture listener and prints what the browser reports.
-//!
-//! This is the harness for working on the channel by hand: start it, pair the
-//! extension with the printed endpoint and token, and play something.
+//! Runs the capture listener and prints what the browser reports. Pair the
+//! extension with the printed endpoint and token, then play something.
 //!
 //! ```text
 //! cargo run -p gunda-capture --example listen

@@ -3,8 +3,7 @@ use std::fmt;
 
 /// Failure while reading a segmented-stream manifest.
 ///
-/// This deliberately carries no URLs, keys, or manifest text: manifests can
-/// contain account-bound tokens and DRM data.
+/// It carries no URLs, keys or manifest text, which can hold account tokens.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ManifestError {
     /// The text is not a manifest of the requested kind.
@@ -21,7 +20,7 @@ pub enum ManifestError {
     SelectionUnavailable,
     /// The manifest exceeds the bounded segment count.
     TooManySegments,
-    /// A recognized feature that this engine refuses to guess about.
+    /// A recognized feature this engine does not handle.
     Unsupported(UnsupportedFeature),
 }
 

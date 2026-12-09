@@ -1,18 +1,5 @@
-//! Browser media capture and source extraction for Gunda.
-//!
-//! A browser extension cannot open a raw socket, so it reports the media it
-//! detects to a small loopback service the Gunda daemon runs. The
-//! channel has two properties that matter for safety:
-//!
-//! - it authenticates with a shared secret, so any page in the browser cannot
-//!   inject downloads into Gunda;
-//! - the wire protocol is documented JSON with explicit limits rather than a
-//!   bespoke binary framing.
-//!
-//! This crate owns the listener, the RFC 6455 subset needed to accept a browser
-//! connection, bounded source extractors, the message protocol, the candidate
-//! model with deduplication, and pairing-token storage. It does not talk to
-//! `gunda-http` or the job manager; the caller decides what a candidate becomes.
+//! Browser media capture for Gunda: the loopback listener the extension
+//! reports to, its pairing token, and the catalog of what was captured.
 //!
 //! ```no_run
 //! use gunda_capture::{CaptureServer, load_or_create_token, token_path};
@@ -34,9 +21,6 @@
 //! # Ok(())
 //! # }
 //! ```
-//!
-//! URLs, page titles, and tokens are never logged by this crate, and the token
-//! has no printable `Debug`.
 
 mod candidate;
 mod error;
@@ -59,7 +43,7 @@ pub use pairing::{
 };
 pub use protocol::{
     CaptureDownloadStatus, CapturedHeader, ClientMessage, MediaFormat, PROTOCOL_VERSION, Refusal,
-    ServerMessage, encode_server_message, parse_client_message,
+    ServerMessage, SiteHeaders, encode_server_message, parse_client_message,
 };
 pub use server::{
     CaptureEvent, CaptureHandle, CaptureServer, CatalogView, DEFAULT_PATH, FormatsResponse,

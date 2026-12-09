@@ -6,10 +6,7 @@ use std::io;
 
 use crate::websocket::WebSocketError;
 
-/// Failure while running the capture channel.
-///
-/// Nothing here carries a URL, a token, or a page title, so an error can be
-/// logged or shown without leaking what the user was browsing.
+/// Failure while running the capture channel. It carries no URLs, tokens or titles.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureError {
     /// The loopback listener could not be bound.

@@ -5,11 +5,7 @@ use url::Url;
 use crate::FinalizeError;
 use crate::finalize::validate_filename;
 
-/// Chooses the publication name for a download.
-///
-/// This is shared policy, not an HTTP detail: every engine must derive the same
-/// final filename for the same job, so protocol engines call it directly instead
-/// of reimplementing the naming rules.
+/// Chooses the publication name for a download. Every engine uses it.
 pub fn plan_destination(
     id: DownloadId,
     url: &Url,
@@ -35,11 +31,6 @@ pub fn plan_destination(
 }
 
 /// The filename a URL implies, when it implies a usable one.
-///
-/// Shared because a download does not always publish the resource it addressed:
-/// a stream is downloaded from segments and published under the name of the
-/// presentation, so the caller needs the same validated stem the namer would
-/// have used.
 pub fn url_filename(url: &Url) -> Option<String> {
     let segment = url.path_segments()?.next_back()?;
 
@@ -51,11 +42,7 @@ pub fn url_filename(url: &Url) -> Option<String> {
     Some(filename.into_owned())
 }
 
-/// Builds a validated filename from a page title.
-///
-/// Browser pages often expose an opaque manifest name while the page title
-/// describes the presentation. Unsafe filesystem characters are replaced and
-/// the title is bounded before the normal filename validation rules are applied.
+/// Builds a validated filename from a page title, replacing unsafe characters.
 #[must_use]
 pub fn title_filename(title: &str, extension: Option<&str>) -> Option<String> {
     let title = strip_page_title_annotations(title.trim());

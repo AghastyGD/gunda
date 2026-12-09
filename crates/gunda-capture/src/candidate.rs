@@ -1,9 +1,5 @@
-//! What the browser reported, and the bounded list of what was kept.
-//!
-//! A report is validated before it becomes a candidate. Validation is the only
-//! place that decides what Gunda is willing to fetch, so it is deliberately
-//! strict: a bad URL or a single stream segment is refused with a typed reason
-//! instead of being handed to the download engine to fail later.
+//! What the browser reported, and the bounded list of what was kept. Validation
+//! here is the only place that decides what Gunda will fetch.
 
 use std::cmp::Reverse;
 use std::collections::HashSet;
@@ -14,9 +10,8 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::extractor::{ExtractedPresentation, MAX_VARIANTS, MediaVariant, SavedVariant};
-use crate::protocol::{CapturedHeader, Refusal};
+use crate::protocol::{CapturedHeader, Refusal, SiteHeaders};
 
-/// How many candidates are kept before the oldest is evicted.
 pub const DEFAULT_CAPACITY: usize = 256;
 
 /// How long a candidate stays after it was last reported.
@@ -26,13 +21,13 @@ const MAX_SAVED_RECORD_BYTES: usize = 256 * 1024;
 
 const MAX_MEDIA_KEY_BYTES: usize = 128;
 
-/// Largest page title kept, in characters.
+// Query fields players use to fetch one piece of a file at a time.
+const RANGE_FIELDS: [&str; 4] = ["bytestart", "byteend", "bytes", "range"];
+
 const MAX_TITLE_CHARS: usize = 200;
 
-/// Largest content type kept, in bytes.
 const MAX_CONTENT_TYPE_BYTES: usize = 128;
 
-/// Largest suggested filename kept, in characters.
 const MAX_FILENAME_CHARS: usize = 200;
 
 // Referer is a URL and can carry a token, so it counts as sensitive.
@@ -64,14 +59,11 @@ pub struct Report {
     variants: Vec<MediaVariant>,
     media_key: Option<String>,
     headers: Vec<RequestHeader>,
+    piece: bool,
 }
 
 impl Report {
     /// Validates a raw report from the extension.
-    ///
-    /// # Errors
-    ///
-    /// Returns the reason the report cannot become a candidate.
     pub fn new(
         url: &str,
         content_type: Option<&str>,
@@ -83,6 +75,10 @@ impl Report {
         if !matches!(url.scheme(), "http" | "https") {
             return Err(Refusal::UnsupportedUrl);
         }
+        let (url, piece) = match whole_resource(&url) {
+            Some(whole) => (whole, true),
+            None => (url, false),
+        };
 
         let page_url = Url::parse(page_url).map_err(|_| Refusal::UnsupportedUrl)?;
 
@@ -111,6 +107,7 @@ impl Report {
             variants: Vec::new(),
             media_key: None,
             headers: Vec::new(),
+            piece,
         })
     }
 
@@ -149,13 +146,10 @@ impl Report {
         self
     }
 
-    /// Keeps a complete response's declared length as a display hint.
-    ///
-    /// Manifests and partial responses carry no complete size, and the caller
-    /// is responsible for only reporting a length from a whole-file response.
+    /// Keeps a whole file's declared length. A piece's length is dropped.
     #[must_use]
     pub fn with_size_bytes(mut self, size_bytes: Option<u64>) -> Self {
-        self.size_bytes = size_bytes.filter(|bytes| *bytes > 0);
+        self.size_bytes = size_bytes.filter(|bytes| *bytes > 0 && !self.piece);
         self
     }
 
@@ -163,7 +157,13 @@ impl Report {
         presentation: ExtractedPresentation,
         page_url: &Url,
         page_title: Option<&str>,
+        sites: &[SiteHeaders],
     ) -> Result<Self, Refusal> {
+        let origin = presentation.url.origin();
+        let headers = sites
+            .iter()
+            .find(|site| Url::parse(&site.origin).is_ok_and(|url| url.origin() == origin))
+            .map_or(&[][..], |site| site.headers.as_slice());
         let title = presentation
             .title
             .clone()
@@ -180,7 +180,7 @@ impl Report {
         report.media_key = presentation.media_key;
         report.size_bytes = report.variants.iter().filter_map(MediaVariant::size).max();
 
-        Ok(report)
+        Ok(report.with_headers(headers))
     }
 }
 
@@ -228,7 +228,6 @@ pub struct SavedCandidate {
 }
 
 impl Candidate {
-    /// The candidate's identifier, unique within one catalog.
     #[must_use]
     pub const fn id(&self) -> CandidateId {
         self.id
@@ -288,10 +287,7 @@ impl Candidate {
         &self.headers
     }
 
-    /// The final path segment of the resource URL, still percent-encoded.
-    ///
-    /// This is for display only. The download engine derives the destination
-    /// file name, and it decodes and sanitises it in one place.
+    /// The final path segment of the resource URL, still percent-encoded, for display.
     #[must_use]
     pub fn path_segment(&self) -> Option<&str> {
         self.url.path_segments()?.next_back()
@@ -393,12 +389,7 @@ pub struct Recorded {
     pub duplicate: bool,
 }
 
-/// The candidates seen so far, newest first.
-///
-/// The list is bounded: once it is full the oldest entry is evicted, so a long
-/// browsing session can never grow it without limit and the most recent
-/// discovery is never the one that gets lost. A candidate that produced a
-/// download is unaffected by eviction; the job manager owns it from then on.
+/// The candidates seen so far, newest first. When full, the oldest is evicted.
 #[derive(Debug)]
 pub struct Catalog {
     candidates: Vec<Candidate>,
@@ -407,7 +398,6 @@ pub struct Catalog {
 }
 
 impl Catalog {
-    /// Creates a catalog that keeps at most `capacity` candidates.
     #[must_use]
     pub fn new(capacity: usize) -> Self {
         Self {
@@ -417,11 +407,7 @@ impl Catalog {
         }
     }
 
-    /// Records a validated report.
-    ///
-    /// A report for a URL that is already known does not create a second
-    /// candidate: it updates that candidate's content type, last-seen time, and
-    /// report count.
+    /// Records a validated report, updating the candidate when its URL is known.
     pub fn record(&mut self, report: Report) -> Recorded {
         let now = SystemTime::now();
 
@@ -433,8 +419,7 @@ impl Catalog {
             existing.last_seen = now;
             existing.seen = existing.seen.saturating_add(1);
 
-            // A later report of the same URL often knows more than the first
-            // one (a media request carries a type; a prediction may not).
+            // A media request carries a type that a predicted URL may lack.
             if report.content_type.is_some() {
                 existing.content_type = report.content_type;
             }
@@ -450,8 +435,7 @@ impl Catalog {
             if !report.headers.is_empty() {
                 existing.headers = report.headers;
             }
-            // Only extraction names the post, and it also knows the post's
-            // title where a network report only has the tab's.
+            // Only extraction names the post, and its title beats the tab's.
             if report.media_key.is_some() {
                 existing.media_key = report.media_key;
                 if report.page_title.is_some() {
@@ -628,11 +612,9 @@ enum Classification {
 
 /// Classifies a reported resource by its content type, then by its path.
 ///
-/// A resource that is not a stream manifest or segment is a complete file. The
-/// extension only reports resources the user asked to download, so the content
-/// type does not have to be media.
+/// Anything that is not a manifest or a segment is a file, media type or not.
 fn classify(url: &Url, content_type: Option<&str>) -> Classification {
-    if range_query(url) || reddit_rendition(url) {
+    if reddit_rendition(url) {
         return Classification::Segment;
     }
 
@@ -650,9 +632,7 @@ fn classify(url: &Url, content_type: Option<&str>) -> Classification {
             | "audio/mpegurl"
             | "audio/x-mpegurl" => return Classification::Downloadable(ResourceKind::Hls),
             "application/dash+xml" => return Classification::Downloadable(ResourceKind::Dash),
-            // A transport stream is what an HLS segment is served as. The
-            // manifest is the resource worth downloading, and reporting every
-            // segment would bury it.
+            // HLS segments are served as transport streams.
             "video/mp2t" => return Classification::Segment,
             _ => {}
         }
@@ -670,13 +650,25 @@ fn classify(url: &Url, content_type: Option<&str>) -> Classification {
     }
 }
 
-fn range_query(url: &Url) -> bool {
-    url.query_pairs().any(|(name, _)| {
-        matches!(
-            name.to_ascii_lowercase().as_str(),
-            "bytestart" | "byteend" | "range"
-        )
-    })
+/// The whole file a piece was fetched from, when the URL names a piece.
+fn whole_resource(url: &Url) -> Option<Url> {
+    let query = url.query()?;
+    let ranged = |field: &&str| {
+        let name = field.split_once('=').map_or(*field, |(name, _)| name);
+        RANGE_FIELDS
+            .iter()
+            .any(|range| name.eq_ignore_ascii_case(range))
+    };
+    if !query.split('&').any(|field| ranged(&field)) {
+        return None;
+    }
+
+    // The other fields keep their exact bytes, since a signature covers them.
+    let kept: Vec<&str> = query.split('&').filter(|field| !ranged(field)).collect();
+    let mut whole = url.clone();
+    whole.set_query((!kept.is_empty()).then(|| kept.join("&")).as_deref());
+
+    Some(whole)
 }
 
 /// Reddit serves video and audio as separate files next to the playlists that
@@ -693,7 +685,6 @@ fn reddit_rendition(url: &Url) -> bool {
     !name.starts_with("HLSPlaylist") && !name.starts_with("DASHPlaylist")
 }
 
-/// The lowercase extension of a URL's final path segment.
 fn extension(url: &Url) -> Option<String> {
     let segment = url.path_segments()?.next_back()?;
     let (_, extension) = segment.rsplit_once('.')?;
@@ -772,7 +763,8 @@ mod tests {
             .expect("the reel is extracted")
             .remove(0);
 
-        Report::from_extracted(presentation, &page_url, page_title).expect("the report is valid")
+        Report::from_extracted(presentation, &page_url, page_title, &[])
+            .expect("the report is valid")
     }
 
     #[test]
@@ -881,16 +873,84 @@ mod tests {
             .expect_err("segments are not captured"),
             Refusal::SegmentStream
         );
+    }
+
+    #[test]
+    fn a_piece_of_a_file_is_reported_as_the_whole_file() {
+        let threads = Report::new(
+            "https://cdn.example.com/o1/v/clip.mp4?_nc_cat=103&oh=sig&bytestart=890&byteend=282333",
+            Some("video/mp4"),
+            "https://www.threads.com/@someone/post/abc",
+            None,
+        )
+        .expect("a piece is captured")
+        .with_size_bytes(Some(281_444));
         assert_eq!(
+            threads.url.as_str(),
+            "https://cdn.example.com/o1/v/clip.mp4?_nc_cat=103&oh=sig"
+        );
+        assert_eq!(threads.kind, ResourceKind::File);
+        assert_eq!(
+            threads.size_bytes, None,
+            "a piece's length is not the file's"
+        );
+
+        let ok = Report::new(
+            "https://vd556.example.net/?expires=1&type=3&sig=abc&id=47&bytes=0-6073",
+            Some("video/mp4"),
+            "https://ok.ru/video/5841377561144",
+            None,
+        )
+        .expect("a piece is captured");
+        assert_eq!(
+            ok.url.as_str(),
+            "https://vd556.example.net/?expires=1&type=3&sig=abc&id=47"
+        );
+
+        let encoded = Report::new(
+            "https://cdn.example.com/a.mp4?oe=6B1D&_nc_oc=Adk%2Bx%20y&bytes=0-9&efg=e+f",
+            None,
+            "https://example.com/watch",
+            None,
+        )
+        .expect("a piece is captured");
+        assert_eq!(
+            encoded.url.as_str(),
+            "https://cdn.example.com/a.mp4?oe=6B1D&_nc_oc=Adk%2Bx%20y&efg=e+f"
+        );
+
+        let bare = Report::new(
+            "https://cdn.example.com/a.mp4?range=0-99",
+            None,
+            "https://example.com/watch",
+            None,
+        )
+        .expect("a piece is captured");
+        assert_eq!(bare.url.as_str(), "https://cdn.example.com/a.mp4");
+    }
+
+    #[test]
+    fn pieces_of_one_file_are_one_candidate() {
+        let mut catalog = Catalog::new(DEFAULT_CAPACITY);
+        let piece = |start: u32| {
             Report::new(
-                "https://cdn.example.com/video.mp4?bytestart=0&byteend=1023",
+                &format!(
+                    "https://cdn.example.com/clip.mp4?sig=a&bytestart={start}&byteend={}",
+                    start + 99
+                ),
                 Some("video/mp4"),
                 "https://example.com/watch",
                 None,
             )
-            .expect_err("a range-marked MP4 is a fragment"),
-            Refusal::SegmentStream
-        );
+            .expect("a piece is captured")
+        };
+
+        let first = catalog.record(piece(0));
+        let second = catalog.record(piece(100));
+
+        assert!(second.duplicate);
+        assert_eq!(first.id, second.id);
+        assert_eq!(catalog.len(), 1);
     }
 
     fn header(name: &str, value: &str) -> CapturedHeader {

@@ -1,9 +1,5 @@
-//! Executing a segmented-media plan through the shared download contract.
-//!
-//! The engine fetches the planned resources in order and appends them to the
-//! same staging file a plain HTTP download uses, then publishes it through the
-//! same validated `finalize_download` path. Nothing about the job lifecycle,
-//! progress reporting, or conflict handling is reimplemented here.
+//! Executes a segmented-media plan through the shared staging file and
+//! `finalize_download` path of plain HTTP downloads.
 
 use std::error::Error;
 use std::fmt;
@@ -36,27 +32,20 @@ use crate::dash;
 use crate::error::ManifestError;
 use crate::hls;
 use crate::mux::{MuxError, mux_mp4};
-use crate::plan::{HlsOutcome, TrackPlan, plan_dash_selected, plan_hls, plan_hls_selected};
+use crate::plan::{
+    HlsOutcome, StreamKind, StreamResource, TrackPlan, plan_dash_selected, plan_hls,
+    plan_hls_selected,
+};
 use crate::presentation::{self, Presentation};
 use crate::resume::{
     PlanFingerprint, ResumePersistence, StreamResumeState, StreamResumeStore, TrackCheckpoint,
 };
 
-/// Largest manifest accepted from the network.
-///
-/// Manifests are text and small; anything larger is not one, and reading it
-/// would be wasted work.
 const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
 
-/// Most segments whose absent lengths are probed before the total is left
-/// unknown instead.
-///
-/// Probing costs one metadata request per segment. Past this many the cost is
-/// no longer worth exactness, and reporting nothing is more honest than
-/// reporting an approximation as though it were measured.
+// Each probe is one metadata request; past this the total is left unknown.
 const MAX_PROBED_RESOURCES: usize = 512;
 
-/// How many metadata probes are in flight at once.
 const PROBE_CONCURRENCY: usize = 8;
 
 /// Extension used when the media's container cannot be recognised.
@@ -89,10 +78,6 @@ impl StreamExecutor {
     }
 
     /// Describes the tracks a presentation offers without downloading any of it.
-    ///
-    /// A capture reports one URL, and a presentation reached that way usually
-    /// carries several qualities and tracks. This reads the manifest so the
-    /// caller can let the user choose before anything is fetched.
     pub async fn inspect(&self, request: &RequestContext) -> Result<Presentation, DownloadFailure> {
         presentation::inspect(&self.client, request).await
     }
@@ -227,9 +212,7 @@ pub struct StreamStagedTransfer {
     staging_paths: Vec<PathBuf>,
 }
 
-/// A whole resource and one byte interval of a larger resource stream
-/// identically but come from different client calls, so they are unified here
-/// rather than duplicating the append loop.
+/// A whole resource or one byte interval of a larger one.
 enum SegmentBody {
     Whole(HttpBody),
     Range(HttpRangeBody),
@@ -272,8 +255,6 @@ impl DownloadExecutor for StreamExecutor {
 
         let (plan, content_type) = self.plan(&request).await?;
 
-        // What the media is and how large it will be are both judgements about
-        // the bytes, not about the manifest, and neither depends on the other.
         let (container, measured_bytes) = tokio::join!(
             self.container(&request, &plan),
             self.measure(&request, &plan)
@@ -286,10 +267,7 @@ impl DownloadExecutor for StreamExecutor {
             },
         };
 
-        // A presentation whose tracks are fetched apart is published as the
-        // one file they are muxed into, not as whichever track happened to be
-        // inspected: reading the first resource says what that track is, and
-        // that track is not the output.
+        // Separate tracks are published as the file they are muxed into.
         let container = if plan.track_count() > 1 {
             Some(Container::Mp4)
         } else {
@@ -371,6 +349,13 @@ impl StreamExecutor {
         &self,
         request: &RequestContext,
     ) -> Result<(TrackPlan, Option<String>), DownloadFailure> {
+        if let Some(audio) = request.companion() {
+            return Ok((
+                companion_plan(request.url(), audio).map_err(manifest_failure)?,
+                None,
+            ));
+        }
+
         let (bytes, content_type) = open_manifest(&self.client, request).await?;
         let base = request.url().clone();
         let text = str::from_utf8(&bytes).map_err(|_| not_textual())?;
@@ -400,9 +385,7 @@ impl StreamExecutor {
                     .fetch_media_playlist(&url, &base, request, 0, bandwidth, declared_total)
                     .await?;
 
-                // A variant that names audio renditions carries no audio of its
-                // own, so the rendition the master points at is part of the
-                // download: fetched apart, muxed together.
+                // A variant that names audio renditions carries no audio itself.
                 let Some(audio) = audio else {
                     return Ok((video, content_type));
                 };
@@ -447,11 +430,8 @@ impl StreamExecutor {
         }
     }
 
-    /// Reads the container the finished file will be.
-    ///
-    /// Best effort: a stream that cannot be read now is not a reason to fail a
-    /// download that may well succeed, so an unreadable resource falls back to
-    /// what the manifest format itself implies.
+    /// Reads the container the finished file will be, falling back to what the
+    /// manifest implies when the resource cannot be read.
     async fn container(&self, request: &RequestContext, plan: &TrackPlan) -> Option<Container> {
         let head = self.read_head(request, plan).await?;
 
@@ -464,8 +444,6 @@ impl StreamExecutor {
         let segment = segment_request(first.url(), request.url(), request.headers());
 
         let mut head = match first.byte_interval() {
-            // A resource addressed part way into a larger one must be read where
-            // the manifest put it, or the bytes belong to something else.
             Some((start, _)) if start > 0 => {
                 let limit = start.saturating_add(SNIFF_BYTES as u64 - 1);
                 let mut body = self
@@ -481,8 +459,6 @@ impl StreamExecutor {
 
                 head
             }
-            // Otherwise one chunk of the resource is enough, and the body is
-            // dropped once it has arrived: only the header was wanted.
             _ => {
                 let mut body = self.client.open(&segment).await.ok()?;
                 let mut head = Vec::new();
@@ -506,10 +482,8 @@ impl StreamExecutor {
 
     /// The exact size of the finished media, when it can be known up front.
     ///
-    /// A manifest frequently declares no lengths at all: an `EXTINF` playlist
-    /// says how long each segment plays, not how large it is. The size is then
-    /// read from the origin with one metadata request per segment, so the
-    /// interface can show a measured total rather than an estimate.
+    /// Lengths a manifest does not declare are asked of the origin, one metadata
+    /// request per segment.
     async fn measure(&self, request: &RequestContext, plan: &TrackPlan) -> Option<u64> {
         if let Some(total) = plan.known_total_bytes() {
             return Some(total);
@@ -546,10 +520,22 @@ impl StreamExecutor {
     }
 }
 
-/// Collects one finished metadata probe.
-///
-/// A probe that panicked, was cancelled, or reported no length leaves the total
-/// unknowable, which `None` carries to the caller.
+/// Plans a picture file and a sound file as the two tracks of one output.
+fn companion_plan(video: &Url, audio: &Url) -> Result<TrackPlan, ManifestError> {
+    let whole = |url: &Url, container: Container| {
+        TrackPlan::new(
+            StreamKind::Dash,
+            vec![StreamResource::new(url.clone(), None)],
+            None,
+            None,
+        )
+        .map(|plan| plan.with_container_hint(container))
+    };
+
+    whole(video, Container::Mp4)?.with_audio(whole(audio, Container::M4a)?)
+}
+
+/// Collects one finished metadata probe; `None` leaves the total unknown.
 async fn finished_probe(probes: &mut tokio::task::JoinSet<Option<u64>>) -> Option<u64> {
     probes.join_next().await?.ok()?
 }
@@ -572,13 +558,8 @@ async fn resource_length(client: &HttpClient, request: &RequestContext) -> Optio
         .and_then(|body| body.metadata().content_length())
 }
 
-/// Names the output after the media it will contain.
-///
-/// A manifest URL names a playlist, so publishing its last path segment
-/// unchanged would save `index.m3u8` for a file that is really an MP4 or a
-/// transport stream. A filename the caller chose always wins; otherwise the
-/// name the shared namer derived is kept and only its extension is replaced
-/// with the container the bytes actually are.
+/// Names the output after the media it will contain. A filename the caller
+/// chose wins; otherwise only the extension is replaced.
 fn name_output(
     destination: DownloadDestination,
     manifest_url: &Url,
@@ -601,15 +582,9 @@ fn name_output(
 
 /// The filename a presentation is published under.
 ///
-/// A manifest URL names a playlist, so its last path segment addresses the
-/// wrong thing: `index.m3u8` for a file that is really an MP4 or a transport
-/// stream. The validated stem of the URL is kept and only its extension is
-/// replaced with the container the media actually is, so the result is as safe
-/// as the name it came from and does not need validating again.
-///
-/// A presentation that is downloaded from a track's own playlist is still named
-/// after the presentation, not after the track, because variant playlists are
-/// frequently all called `index.m3u8`.
+/// A manifest URL ends in a playlist name such as `index.m3u8`, so the stem is
+/// kept with the media's extension. Variant playlists often share that name, so
+/// a track's playlist is named after the presentation.
 #[must_use]
 pub fn output_filename(manifest_url: &Url, container: Option<Container>) -> Option<String> {
     let name = url_filename(manifest_url)?;
@@ -713,13 +688,8 @@ impl PreparedTransfer for StreamPreparedTransfer {
 }
 
 impl StreamPreparedTransfer {
-    /// Fetches every track and combines them into the one published file.
-    ///
-    /// Separate tracks cannot be concatenated: only muxing produces a file a
-    /// player can use. Each track is therefore fetched into a staging file of
-    /// its own and the two are then written into the partial file the shared
-    /// machinery publishes from. Staging is removed after publication; a pause
-    /// keeps it so the next attempt can continue.
+    /// Fetches each track into its own staging file and muxes them into the
+    /// partial file. A pause keeps the track files for the next attempt.
     async fn transfer_muxed(
         self,
         progress: TransferProgress,
@@ -789,9 +759,8 @@ impl StreamPreparedTransfer {
 
     /// Fetches one track's resources into its own staging file.
     ///
-    /// Returns the track's total staged bytes and whether the transfer was
-    /// stopped; `base` is what the progress counts from, so a second track
-    /// continues the count rather than restarting it.
+    /// Returns the staged bytes and whether the transfer was stopped. Progress
+    /// counts on from `base`.
     async fn write_track(
         &self,
         track: u8,
@@ -837,8 +806,6 @@ impl StreamPreparedTransfer {
             let request = segment_request(resource.url(), &self.manifest_url, &self.headers);
             let resource_start = written;
 
-            // A ranged segment is one interval of a larger resource, so it must
-            // be requested as a range; the body is then only that interval.
             let mut body = match resource.byte_interval() {
                 Some((first, last)) => SegmentBody::Range(
                     self.client
@@ -1098,8 +1065,7 @@ fn validate_track_bounds(
 /// Turns a muxing failure into a download failure.
 fn mux_failure(error: MuxError) -> DownloadFailure {
     match error {
-        // The tracks were fetched from the origin, so what is wrong with them
-        // says something about the origin's media.
+        // Malformed tracks are the origin's media, not a local fault.
         MuxError::Malformed(_) | MuxError::Unsupported(_) => DownloadFailure::new(
             FailureKind::InvalidResponse,
             "the separate tracks are not a form that can be combined into one file",
@@ -1185,11 +1151,9 @@ pub(crate) async fn open_manifest(
 
 /// Builds the request for one segment.
 ///
-/// Headers are only carried over to the same origin as the manifest. Segments
-/// are frequently served from a third-party host, and forwarding captured
-/// cookies or authorization to a host the user did not configure would leak
-/// credentials. Range and validator headers are dropped because they describe
-/// the manifest request, not the segment.
+/// Captured headers go only to the manifest's origin: segments are often on a
+/// CDN that must not see cookies. Range and validator headers belong to the
+/// manifest request and are dropped.
 pub(crate) fn segment_request(
     url: &Url,
     manifest_url: &Url,

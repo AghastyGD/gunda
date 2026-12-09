@@ -2,6 +2,7 @@
 
 mod credentials;
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
@@ -9,7 +10,7 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use gunda_capture::{
     Candidate, CandidateId, CaptureDownloadStatus, CaptureEvent, CaptureHandle, CaptureServer,
@@ -25,17 +26,21 @@ use gunda_core::download::{
     ExecutionSelection, FailureKind, FileConflictPolicy, NewDownload, RequestContext,
     RequestHeader, ResourceDescriptor, ResourceKind,
 };
-use gunda_http::{HttpClient, HttpExecutor, title_filename, url_filename};
+use gunda_http::{HttpClient, HttpError, HttpExecutor, title_filename, url_filename};
 use gunda_ipc::{
     CaptureStatus as IpcCaptureStatus, CaptureTrackChoice, CaptureTrackView, CaptureTracks,
     CaptureView, ClientMessage, Command, Connection, JobView, NativePath, PROTOCOL_VERSION,
     ServerMessage, Snapshot,
 };
 use gunda_storage::{RuntimeLease, SqliteCaptureStore, SqliteDownloadRepository, StoredCapture};
-use gunda_stream::{PresentationTrack, StreamExecutor, TrackKind, TrackSize};
+use gunda_stream::{
+    FragmentedTracks, LAYOUT_BYTES, PresentationTrack, StreamExecutor, TrackKind, TrackSize,
+    fragmented_tracks,
+};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
-use tokio::time::timeout;
+use tokio::task::JoinSet;
+use tokio::time::{Instant, timeout, timeout_at};
 use url::Url;
 
 use crate::credentials::{CredentialVault, keyring_key, no_keyring};
@@ -44,6 +49,12 @@ const MAX_AUTOMATIC_ATTEMPTS: u8 = 3;
 const MAX_CONCURRENT_DOWNLOADS: usize = 3;
 const GREETING_DEADLINE: Duration = Duration::from_secs(10);
 const CAPTURE_PORT: u16 = 48_123;
+const MAX_PAIRED_CAPTURES: usize = 16;
+const MAX_KNOWN_LAYOUTS: usize = 512;
+const LAYOUT_DEADLINE: Duration = Duration::from_secs(8);
+// Picture and sound of one playback are requested close together.
+const PAIR_WINDOW: Duration = Duration::from_secs(60);
+const MIN_DURATION_TOLERANCE_MS: u64 = 1000;
 
 /// Failure while starting or running the daemon.
 #[derive(Debug)]
@@ -82,6 +93,14 @@ impl From<gunda_ipc::IpcError> for DaemonError {
 struct Engines {
     http: HttpExecutor,
     stream: StreamExecutor,
+    probe: Arc<HttpClient>,
+}
+
+/// A picture-only capture and its sound.
+struct TrackPair {
+    video: Candidate,
+    audio: Candidate,
+    size: Option<(u32, u32)>,
 }
 
 /// Adds the download's vault credentials to each attempt.
@@ -200,6 +219,8 @@ struct Daemon {
     capture_store: SqliteCaptureStore,
     // How many reports each stored capture had when written.
     stored_captures: HashMap<CandidateId, u32>,
+    // `None` records a file that is not one fragmented track.
+    layouts: HashMap<Url, Option<FragmentedTracks>>,
     last_download_directory: Option<PathBuf>,
     inspection_sequence: u64,
     notice: Option<String>,
@@ -488,6 +509,17 @@ impl Daemon {
         directory: NativePath,
         track: Option<CaptureTrackChoice>,
     ) -> Result<DownloadId, String> {
+        if track.is_none()
+            && let Ok(candidate) = self.capture_candidate(id)
+            && let Some(pair) = self
+                .pairs(&candidate)
+                .await
+                .into_iter()
+                .find(|pair| pair.video.id() == id || pair.audio.id() == id)
+        {
+            return self.download_pair(pair, directory, None).await;
+        }
+
         let captured = self.captured(id)?;
         let directory = directory
             .to_path()
@@ -578,13 +610,186 @@ impl Daemon {
             .ok_or_else(|| "Browser capture is not available.".to_string())
     }
 
-    fn captured(&self, id: CandidateId) -> Result<Captured, String> {
-        let candidate = self
-            .capture_handle()?
+    fn capture_candidate(&self, id: CandidateId) -> Result<Candidate, String> {
+        self.capture_handle()?
             .view()
             .get(id)
             .cloned()
-            .ok_or_else(|| "That video is no longer in the list.".to_string())?;
+            .ok_or_else(|| "That video is no longer in the list.".to_string())
+    }
+
+    /// The picture-only captures on a candidate's page, each with its sound.
+    async fn pairs(&mut self, candidate: &Candidate) -> Vec<TrackPair> {
+        if !single_file(candidate) {
+            return Vec::new();
+        }
+        let Ok(capture) = self.capture_handle() else {
+            return Vec::new();
+        };
+        let mut siblings: Vec<Candidate> = capture
+            .view()
+            .candidates()
+            .iter()
+            .filter(|other| {
+                other.id() != candidate.id()
+                    && other.page_url() == candidate.page_url()
+                    && single_file(other)
+            })
+            .take(MAX_PAIRED_CAPTURES - 1)
+            .cloned()
+            .collect();
+        // A lone file has nothing to pair with, so its origin is not asked.
+        if siblings.is_empty() {
+            return Vec::new();
+        }
+        siblings.push(candidate.clone());
+
+        let layouts = self.layouts_of(&siblings).await;
+        let single = layouts
+            .iter()
+            .any(|(other, tracks)| other.id() == candidate.id() && tracks.is_single_track());
+        if !single {
+            return Vec::new();
+        }
+        let (videos, audios): (Vec<_>, Vec<_>) = layouts
+            .into_iter()
+            .filter(|(_, tracks)| tracks.is_single_track())
+            .partition(|(_, tracks)| tracks.has_video());
+        let mut pairs: Vec<TrackPair> = videos
+            .into_iter()
+            .filter_map(|(video, tracks)| {
+                let audio = partner(&video, &tracks, &audios)?.clone();
+                Some(TrackPair {
+                    video,
+                    audio,
+                    size: tracks.video_size(),
+                })
+            })
+            .collect();
+        pairs.sort_by_key(|pair| Reverse(pair.size.map(|(width, height)| width.min(height))));
+        pairs
+    }
+
+    /// The fragmented layout of each candidate that has one.
+    ///
+    /// Unknown files are read together under one deadline. An unreachable
+    /// origin is asked again next time; a readable file is not.
+    async fn layouts_of(&mut self, candidates: &[Candidate]) -> Vec<(Candidate, FragmentedTracks)> {
+        let mut probes = JoinSet::new();
+        for candidate in candidates {
+            if self.layouts.contains_key(candidate.url()) {
+                continue;
+            }
+            let client = Arc::clone(&self.engines.probe);
+            let request = RequestContext::new(
+                candidate.url().clone(),
+                candidate.request_headers().to_vec(),
+            );
+            probes.spawn(async move {
+                let tracks = read_layout(&client, &request).await;
+                (request.url().clone(), tracks)
+            });
+        }
+        let deadline = Instant::now() + LAYOUT_DEADLINE;
+        while let Ok(Some(probe)) = timeout_at(deadline, probes.join_next()).await {
+            let Ok((url, Ok(tracks))) = probe else {
+                continue;
+            };
+            if self.layouts.len() >= MAX_KNOWN_LAYOUTS {
+                self.layouts.clear();
+            }
+            self.layouts.insert(url, tracks);
+        }
+
+        candidates
+            .iter()
+            .filter_map(|candidate| {
+                let tracks = (*self.layouts.get(candidate.url())?)?;
+                Some((candidate.clone(), tracks))
+            })
+            .collect()
+    }
+
+    async fn download_tracks(
+        &mut self,
+        candidate: &Candidate,
+        ids: &str,
+        directory: NativePath,
+        filename: Option<String>,
+    ) -> Result<DownloadId, String> {
+        let invalid = || "That format is no longer available.".to_string();
+        let (video, audio) = ids
+            .split_once(':')
+            .and_then(|(video, audio)| Some((video.parse().ok()?, audio.parse().ok()?)))
+            .ok_or_else(invalid)?;
+        let pair = TrackPair {
+            video: self.capture_candidate(video)?,
+            audio: self.capture_candidate(audio)?,
+            size: None,
+        };
+        let same_page =
+            |other: &Candidate| other.page_url() == candidate.page_url() && single_file(other);
+        if !same_page(&pair.video) || !same_page(&pair.audio) {
+            return Err(invalid());
+        }
+
+        self.download_pair(pair, directory, filename).await
+    }
+
+    async fn download_pair(
+        &mut self,
+        pair: TrackPair,
+        directory: NativePath,
+        filename: Option<String>,
+    ) -> Result<DownloadId, String> {
+        let active = self.manager.jobs().into_iter().find(|job| {
+            job.request().url() == pair.video.url()
+                && job.request().companion() == Some(pair.audio.url())
+                && matches!(
+                    job.state(),
+                    DownloadState::Queued | DownloadState::Downloading
+                )
+        });
+        if let Some(job) = active {
+            return Ok(job.id());
+        }
+        let directory = directory
+            .to_path()
+            .map_err(|_| "Invalid destination folder.")?;
+        let filename = filename.or_else(|| {
+            preferred_capture_filename(pair.video.filename(), pair.video.page_title(), Some("mp4"))
+        });
+        // Sensitive headers go to the vault, never into the job record.
+        let (credentials, public): (Vec<RequestHeader>, Vec<RequestHeader>) = pair
+            .video
+            .request_headers()
+            .iter()
+            .cloned()
+            .partition(RequestHeader::is_sensitive);
+        let request = RequestContext::new(pair.video.url().clone(), public)
+            .with_companion(pair.audio.url().clone());
+
+        let id = self
+            .manager
+            .create(NewDownload::new(
+                request,
+                DownloadDestination::new(directory.clone(), filename, FileConflictPolicy::Rename),
+                pair.video.origin(),
+            ))
+            .await
+            .map_err(|_| "Could not save the new download.")?
+            .download_id();
+
+        self.credentials.keep(id, credentials).await;
+        self.pending_engines.insert(id, JobEngine::Stream);
+        self.last_download_directory = Some(directory);
+        self.capture_tracks = None;
+        self.inspection_sequence = self.inspection_sequence.saturating_add(1);
+        Ok(id)
+    }
+
+    fn captured(&self, id: CandidateId) -> Result<Captured, String> {
+        let candidate = self.capture_candidate(id)?;
         let engine = capture_engine(&candidate)?;
 
         Ok(Captured {
@@ -603,12 +808,7 @@ impl Daemon {
     fn engine_of(&self, id: DownloadId) -> JobEngine {
         self.manager
             .job(id)
-            .map(|job| {
-                engine_for(
-                    job.request().url(),
-                    job.resource().map(ResourceDescriptor::kind),
-                )
-            })
+            .map(|job| job_engine(&job))
             .unwrap_or(JobEngine::Http)
     }
 
@@ -620,12 +820,10 @@ impl Daemon {
                 break;
             };
             let id = job.id();
-            let engine = self.pending_engines.remove(&id).unwrap_or_else(|| {
-                engine_for(
-                    job.request().url(),
-                    job.resource().map(ResourceDescriptor::kind),
-                )
-            });
+            let engine = self
+                .pending_engines
+                .remove(&id)
+                .unwrap_or_else(|| job_engine(&job));
             let cancellation = DownloadCancellation::new();
             self.active_jobs.insert(id, cancellation.clone());
 
@@ -842,6 +1040,7 @@ pub async fn run_with(directory: PathBuf, keyring: CredentialKeyring) -> Result<
             HttpClient::new().map_err(|_| DaemonError::Runtime)?,
             stream_store,
         ),
+        probe: Arc::new(HttpClient::new().map_err(|_| DaemonError::Runtime)?),
     });
     let (capture, capture_problem) = start_capture(&directory, saved_captures).await;
     let token = load_or_create_token(&directory.join("gundad-token"))
@@ -874,6 +1073,7 @@ pub async fn run_with(directory: PathBuf, keyring: CredentialKeyring) -> Result<
         capture_tracks: None,
         capture_store,
         stored_captures,
+        layouts: HashMap::new(),
         last_download_directory: None,
         inspection_sequence: 0,
         notice: None,
@@ -1019,6 +1219,23 @@ impl Daemon {
                     let _ = reply.send(Err(Refusal::CaptureUnavailable));
                     return;
                 };
+                if let Some(ids) = format
+                    .as_deref()
+                    .and_then(|format| format.strip_prefix("tracks:"))
+                {
+                    let result = match self
+                        .download_tracks(&candidate, ids, directory, filename)
+                        .await
+                    {
+                        Ok(id) => download_id_value(id).ok_or(Refusal::CaptureUnavailable),
+                        Err(message) => {
+                            self.notice = Some(message);
+                            Err(Refusal::CaptureUnavailable)
+                        }
+                    };
+                    let _ = reply.send(result);
+                    return;
+                }
                 let choice = capture_choice(&candidate, format.as_deref(), filename);
                 let result = match choice {
                     Ok(choice) => {
@@ -1092,11 +1309,24 @@ impl Daemon {
     }
 
     async fn formats_for_candidate(
-        &self,
+        &mut self,
         candidate: &Candidate,
     ) -> Result<FormatsResponse, Refusal> {
-        let formats = if candidate.kind() == ResourceKind::File && !candidate.variants().is_empty()
-        {
+        let pairs = self.pairs(candidate).await;
+        let formats = if !pairs.is_empty() {
+            pairs
+                .iter()
+                .map(|pair| MediaFormat {
+                    label: pair.size.map_or_else(
+                        || String::from("Video"),
+                        |(width, height)| format!("{}p", width.min(height)),
+                    ),
+                    group: None,
+                    details: String::from("Video and audio"),
+                    format: format!("tracks:{}:{}", pair.video.id(), pair.audio.id()),
+                })
+                .collect()
+        } else if candidate.kind() == ResourceKind::File && !candidate.variants().is_empty() {
             candidate
                 .variants()
                 .iter()
@@ -1553,6 +1783,69 @@ fn capture_engine(candidate: &Candidate) -> Result<JobEngine, String> {
     }
 }
 
+/// A plain captured file, as opposed to a stream or a page's quality list.
+fn single_file(candidate: &Candidate) -> bool {
+    candidate.kind() == ResourceKind::File && candidate.variants().is_empty()
+}
+
+async fn read_layout(
+    client: &HttpClient,
+    request: &RequestContext,
+) -> Result<Option<FragmentedTracks>, HttpError> {
+    let mut body = client.open(request).await?;
+    let mut head = Vec::new();
+    while head.len() < LAYOUT_BYTES {
+        let Some(chunk) = body.next_chunk().await? else {
+            break;
+        };
+        head.extend_from_slice(&chunk);
+    }
+    head.truncate(LAYOUT_BYTES);
+
+    Ok(fragmented_tracks(&head))
+}
+
+/// The sound capture that belongs with a picture capture.
+///
+/// Equal durations decide when both files declare one; otherwise the sound
+/// fetched nearest in time, within [`PAIR_WINDOW`], is taken.
+fn partner<'a>(
+    video: &Candidate,
+    tracks: &FragmentedTracks,
+    audios: &'a [(Candidate, FragmentedTracks)],
+) -> Option<&'a Candidate> {
+    let apart = |audio: &Candidate| time_between(video.first_seen(), audio.first_seen());
+
+    if let Some(duration) = tracks.duration_millis() {
+        let tolerance = (duration / 50).max(MIN_DURATION_TOLERANCE_MS);
+        let matched = audios
+            .iter()
+            .filter_map(|(audio, sound)| {
+                let difference = sound.duration_millis()?.abs_diff(duration);
+                (difference <= tolerance).then_some((audio, difference))
+            })
+            .min_by_key(|(audio, difference)| (*difference, apart(audio)));
+        if let Some((audio, _)) = matched {
+            return Some(audio);
+        }
+    }
+
+    audios
+        .iter()
+        .filter(|(audio, sound)| {
+            (tracks.duration_millis().is_none() || sound.duration_millis().is_none())
+                && apart(audio) <= PAIR_WINDOW
+        })
+        .min_by_key(|(audio, _)| apart(audio))
+        .map(|(audio, _)| audio)
+}
+
+fn time_between(first: SystemTime, second: SystemTime) -> Duration {
+    first
+        .duration_since(second)
+        .unwrap_or_else(|later| later.duration())
+}
+
 fn capture_view(candidate: &Candidate) -> CaptureView {
     CaptureView {
         id: candidate.id(),
@@ -1867,6 +2160,17 @@ fn validate_url(value: &str) -> Result<Url, String> {
         return Err("URLs containing a username or password are not supported.".into());
     }
     Ok(url)
+}
+
+// Two files muxed into one are only ever planned by the stream engine.
+fn job_engine(job: &DownloadJob) -> JobEngine {
+    if job.request().companion().is_some() {
+        return JobEngine::Stream;
+    }
+    engine_for(
+        job.request().url(),
+        job.resource().map(ResourceDescriptor::kind),
+    )
 }
 
 fn engine_for(url: &Url, resource: Option<ResourceKind>) -> JobEngine {
