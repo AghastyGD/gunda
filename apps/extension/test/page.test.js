@@ -16,10 +16,12 @@ function install(
   locationUrl = 'https://www.instagram.com/reels/example/',
   xhr = MockXMLHttpRequest,
   performanceEntries = null,
+  { document, flashvars } = {},
 ) {
   const messages = [];
   const window = {
     fetch,
+    flashvars,
     addEventListener() {},
     postMessage(message) {
       messages.push(message);
@@ -37,6 +39,7 @@ function install(
     },
     clearInterval() {},
     ...(performanceEntries ? { performance: { getEntriesByType: () => performanceEntries } } : {}),
+    ...(document ? { document } : {}),
     console,
   });
 
@@ -349,6 +352,88 @@ test('reports a piece of a media file from resource timing', () => {
 
   assert.equal(messages.length, 1);
   assert.equal(messages[0].url, 'https://cdn.example.com/clip.mp4?bytes=0-65535');
+});
+
+function playerPage(videos) {
+  return {
+    readyState: 'complete',
+    scripts: [],
+    addEventListener() {},
+    querySelectorAll: (selector) => (selector === 'video' ? videos : []),
+  };
+}
+
+function videoWithSources(sources) {
+  return {
+    querySelectorAll: () =>
+      sources.map(({ src, type = '', attributes = {} }) => ({
+        src,
+        type,
+        dataset: {},
+        getAttribute: (name) => attributes[name] ?? null,
+      })),
+  };
+}
+
+test('reports every quality a KVS player lists before it plays', () => {
+  const { messages } = install(
+    async () => new Response(),
+    'https://tube.example.com/videos/1/title/',
+    MockXMLHttpRequest,
+    null,
+    {
+      document: playerPage([]),
+      flashvars: {
+        video_id: '1',
+        video_url: 'https://tube.example.com/get_file/1/a/1.mp4/',
+        video_url_text: '480p',
+        video_alt_url: 'https://tube.example.com/get_file/1/b/1_720p.mp4/',
+        video_alt_url_text: '720p HD',
+        autoplay: false,
+      },
+    },
+  );
+
+  assert.equal(messages.length, 1);
+  assert.equal(messages[0].kind, 'source');
+  assert.equal(messages[0].source_url, 'https://tube.example.com/videos/1/title/');
+  assert.deepEqual(JSON.parse(JSON.stringify(messages[0].document)), {
+    video_id: '1',
+    video_url: 'https://tube.example.com/get_file/1/a/1.mp4/',
+    video_url_text: '480p',
+    video_alt_url: 'https://tube.example.com/get_file/1/b/1_720p.mp4/',
+    video_alt_url_text: '720p HD',
+  });
+});
+
+test('reports the labelled sources of a video as one list', () => {
+  const { messages } = install(
+    async () => new Response(),
+    'https://player.example.com/video/1/',
+    MockXMLHttpRequest,
+    null,
+    {
+      document: playerPage([
+        videoWithSources([
+          {
+            src: 'https://cdn.example.com/1/360.mp4',
+            type: 'video/mp4',
+            attributes: { title: '360p' },
+          },
+          { src: 'https://cdn.example.com/1/1080.mp4', attributes: { size: '1080' } },
+        ]),
+        videoWithSources([{ src: 'https://cdn.example.com/2/only.mp4' }]),
+      ]),
+    },
+  );
+
+  assert.equal(messages.length, 1);
+  assert.deepEqual(JSON.parse(JSON.stringify(messages[0].document)), {
+    sources: [
+      { src: 'https://cdn.example.com/1/360.mp4', mimeType: 'video/mp4', quality: '360p' },
+      { src: 'https://cdn.example.com/1/1080.mp4', quality: '1080p' },
+    ],
+  });
 });
 
 test('forwards media hints from JSON on an unrecognised site', async () => {

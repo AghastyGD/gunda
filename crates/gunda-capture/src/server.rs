@@ -23,7 +23,7 @@ use crate::extractor;
 use crate::pairing::PairingToken;
 use crate::protocol::{
     CaptureDownloadStatus, ClientMessage, FEATURE_BROWSER_DOWNLOAD, FEATURE_BROWSER_SESSION,
-    MediaFormat, PROTOCOL_VERSION, Refusal, ServerMessage, encode_server_message,
+    MediaFormat, PROTOCOL_VERSION, Refusal, ServerMessage, SiteHeaders, encode_server_message,
     parse_client_message,
 };
 use crate::websocket::WebSocket;
@@ -685,7 +685,14 @@ async fn converse(
                 page_url,
                 page_title,
                 document,
-            }) => match source_reports(&source_url, &page_url, page_title.as_deref(), &document) {
+                headers,
+            }) => match source_reports(
+                &source_url,
+                &page_url,
+                page_title.as_deref(),
+                &document,
+                &headers,
+            ) {
                 Ok(reports) => {
                     let mut accepted = Vec::with_capacity(reports.len());
                     let mut duplicates = Vec::with_capacity(reports.len());
@@ -951,6 +958,7 @@ fn source_reports(
     page_url: &str,
     page_title: Option<&str>,
     document: &serde_json::Value,
+    sites: &[SiteHeaders],
 ) -> Result<Vec<Report>, Refusal> {
     let source_url = Url::parse(source_url).map_err(|_| Refusal::UnsupportedUrl)?;
     let page_url = Url::parse(page_url).map_err(|_| Refusal::UnsupportedUrl)?;
@@ -961,7 +969,7 @@ fn source_reports(
 
     extractor::extract(&page_url, &source_url, document)?
         .into_iter()
-        .map(|presentation| Report::from_extracted(presentation, &page_url, page_title))
+        .map(|presentation| Report::from_extracted(presentation, &page_url, page_title, sites))
         .collect()
 }
 
@@ -1019,7 +1027,7 @@ mod tests {
     };
     use crate::candidate::{Catalog, Report};
     use crate::pairing::PairingToken;
-    use crate::protocol::{ClientMessage, PROTOCOL_VERSION};
+    use crate::protocol::{CapturedHeader, ClientMessage, PROTOCOL_VERSION, SiteHeaders};
     use crate::test_client::TestClient;
 
     const EXTENSION_ORIGIN: &str = "chrome-extension://abcdefghijklmnopabcdefghijklmnop";
@@ -1035,11 +1043,64 @@ mod tests {
     }
 
     fn record_source(catalog: &mut Catalog, page_url: &str, document: &serde_json::Value) {
-        for report in source_reports("https://example.com/api/graphql", page_url, None, document)
-            .expect("the source has media")
+        for report in source_reports(
+            "https://example.com/api/graphql",
+            page_url,
+            None,
+            document,
+            &[],
+        )
+        .expect("the source has media")
         {
             catalog.record(report);
         }
+    }
+
+    #[test]
+    fn a_source_video_gets_the_headers_sent_to_its_own_origin() {
+        let header = |name: &str, value: &str| CapturedHeader {
+            name: name.to_owned(),
+            value: value.to_owned(),
+        };
+        let sites = [
+            SiteHeaders {
+                origin: String::from("https://other.example"),
+                headers: vec![header("Cookie", "other=1")],
+            },
+            SiteHeaders {
+                origin: String::from("https://cdn.example"),
+                headers: vec![header("Referer", "https://player.example/")],
+            },
+        ];
+        let document = json!({
+            "sources": [
+                {"src": "https://cdn.example/1/360.mp4", "quality": "360p"},
+                {"src": "https://cdn.example/1/720.mp4", "quality": "720p"}
+            ]
+        });
+
+        let mut catalog = Catalog::new(4);
+        for report in source_reports(
+            "https://player.example/video/1/",
+            "https://site.example/watch/1.html",
+            None,
+            &document,
+            &sites,
+        )
+        .expect("the source has media")
+        {
+            catalog.record(report);
+        }
+
+        let [candidate] = catalog.candidates() else {
+            panic!("the qualities form one video");
+        };
+        let headers = candidate
+            .request_headers()
+            .iter()
+            .map(|header| (header.name(), header.value()))
+            .collect::<Vec<_>>();
+        assert_eq!(headers, [("referer", "https://player.example/")]);
     }
 
     #[test]

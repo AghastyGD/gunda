@@ -27,6 +27,9 @@ const SENT_HEADERS_TTL_MS = 2 * 60 * 1000;
 const SENT_HEADERS_LIMIT = 256;
 const PINNED_HEADERS_TTL_MS = 15 * 60 * 1000;
 const PINNED_HEADERS_LIMIT = 32;
+const SITE_HEADERS = new Set(['cookie', 'user-agent']);
+const SITE_HEADERS_LIMIT = 256;
+const MAX_SOURCE_SITES = 8;
 
 let connection: WebSocket | null = null;
 // Pairing is read asynchronously, so a second connect() during the read would
@@ -405,6 +408,8 @@ function flush(): void {
 // Memory only: headers must never reach chrome.storage.
 const sentHeaders = new Map<string, { headers: CapturedHeader[]; at: number }>();
 const pinnedHeaders = new Map<string, { headers: CapturedHeader[]; at: number }>();
+// What each tab last sent to an origin, for media it has not requested yet.
+const siteHeaders = new Map<string, { headers: CapturedHeader[]; at: number }>();
 let useBrowserSession = true;
 
 function applySessionSetting(value: unknown): void {
@@ -412,6 +417,7 @@ function applySessionSetting(value: unknown): void {
   if (!useBrowserSession) {
     sentHeaders.clear();
     pinnedHeaders.clear();
+    siteHeaders.clear();
   }
 }
 
@@ -467,6 +473,65 @@ function headersFor(url: string): CapturedHeader[] {
   return pinned.length > 0 ? pinned : recentHeaders(sentHeaders, url, SENT_HEADERS_TTL_MS);
 }
 
+// The headers a page in this frame would send for media it has not loaded yet.
+// Like the browser default, another origin gets only the frame's origin as Referer.
+function frameHeaders(tabId: number, frameUrl: string, url: string): CapturedHeader[] {
+  if (!useBrowserSession || !serverFeatures.has(BROWSER_SESSION_FEATURE)) {
+    return [];
+  }
+  let target: URL;
+  let frame: URL;
+  try {
+    target = new URL(url);
+    frame = new URL(frameUrl);
+  } catch {
+    return [];
+  }
+  if (!/^https?:$/.test(target.protocol) || !/^https?:$/.test(frame.protocol)) {
+    return [];
+  }
+  frame.hash = '';
+  const headers = recentHeaders(
+    siteHeaders,
+    `${tabId} ${target.origin}`,
+    PINNED_HEADERS_TTL_MS,
+  ).slice();
+  const agent = globalThis.navigator?.userAgent;
+  if (agent && !headers.some((header) => header.name === 'user-agent')) {
+    headers.push({ name: 'user-agent', value: agent });
+  }
+  const downgrade = frame.protocol === 'https:' && target.protocol === 'http:';
+  if (!downgrade) {
+    headers.push({
+      name: 'referer',
+      value: frame.origin === target.origin ? frame.href : `${frame.origin}/`,
+    });
+  }
+  return headers;
+}
+
+function sourceSites(
+  tabId: number,
+  frameUrl: string,
+  document: unknown,
+): { origin: string; headers: CapturedHeader[] }[] {
+  const text = JSON.stringify(document) ?? '';
+  const origins = new Set<string>();
+  for (const match of text.matchAll(/https?:\/\/[^/"\\\s?#]+(?=\/)/gi)) {
+    try {
+      origins.add(new URL(match[0]).origin);
+    } catch {
+      continue;
+    }
+    if (origins.size >= MAX_SOURCE_SITES) {
+      break;
+    }
+  }
+  return [...origins]
+    .map((origin) => ({ origin, headers: frameHeaders(tabId, frameUrl, `${origin}/`) }))
+    .filter((site) => site.headers.length > 0);
+}
+
 function pinHeaders(url: string, ...earlier: string[]): void {
   for (const sent of [url, ...earlier]) {
     const headers = recentHeaders(sentHeaders, sent, SENT_HEADERS_TTL_MS);
@@ -488,7 +553,10 @@ function sessionHeaders(headers: chrome.webRequest.HttpHeader[] | undefined): Ca
   return kept;
 }
 
-function reportCandidate(candidate: CandidateReport): void {
+function reportCandidate(
+  candidate: CandidateReport,
+  frame?: { tabId: number; url: string },
+): void {
   if (!candidate.url) {
     return;
   }
@@ -510,7 +578,9 @@ function reportCandidate(candidate: CandidateReport): void {
   }
 
   if (greeted && connection?.readyState === WebSocket.OPEN) {
-    const headers = headersFor(candidate.url);
+    const sent = headersFor(candidate.url);
+    const headers =
+      sent.length > 0 || !frame ? sent : frameHeaders(frame.tabId, frame.url, candidate.url);
     connection.send(
       JSON.stringify({
         kind: 'candidate',
@@ -524,20 +594,29 @@ function reportCandidate(candidate: CandidateReport): void {
   enqueue(JSON.stringify({ kind: 'candidate', ...candidate }));
 }
 
-function reportSource(source: {
-  source_url: string;
-  page_url: string;
-  page_title: string | null;
-  document: unknown;
-}): void {
-  const message = JSON.stringify({ kind: 'source', ...source });
+function reportSource(
+  source: {
+    source_url: string;
+    page_url: string;
+    page_title: string | null;
+    document: unknown;
+  },
+  frame?: { tabId: number; url: string },
+): void {
+  const ready = greeted && connection?.readyState === WebSocket.OPEN;
+  const headers = ready && frame ? sourceSites(frame.tabId, frame.url, source.document) : [];
+  const message = JSON.stringify({
+    kind: 'source',
+    ...source,
+    ...(headers.length > 0 ? { headers } : {}),
+  });
   if (new TextEncoder().encode(message).byteLength > MAX_SOURCE_MESSAGE_BYTES) {
     void count('source_too_large');
     return;
   }
 
-  if (greeted && connection?.readyState === WebSocket.OPEN) {
-    connection.send(message);
+  if (ready) {
+    connection?.send(message);
     return;
   }
 
@@ -1598,6 +1677,15 @@ chrome.webRequest.onSendHeaders.addListener(
     if (headers.length > 0) {
       rememberHeaders(sentHeaders, details.url, headers, SENT_HEADERS_LIMIT);
     }
+    const site = headers.filter((header) => SITE_HEADERS.has(header.name));
+    if (site.length > 0) {
+      rememberHeaders(
+        siteHeaders,
+        `${details.tabId} ${new URL(details.url).origin}`,
+        site,
+        SITE_HEADERS_LIMIT,
+      );
+    }
   },
   {
     urls: ['<all_urls>'],
@@ -1716,24 +1804,35 @@ chrome.runtime.onMessage.addListener((value: unknown, sender, sendResponse) => {
     return;
   }
 
+  const frame =
+    sender.tab.id !== undefined
+      ? { tabId: sender.tab.id, url: sender.url ?? sender.tab.url }
+      : undefined;
+
   if (message.kind === 'source') {
-    reportSource({
-      source_url: message.source_url,
-      page_url: sender.tab.url,
-      page_title: sender.tab.title ?? null,
-      document: message.document,
-    });
+    reportSource(
+      {
+        source_url: message.source_url,
+        page_url: sender.tab.url,
+        page_title: sender.tab.title ?? null,
+        document: message.document,
+      },
+      frame,
+    );
     return;
   }
 
   if (message.kind === 'candidate') {
-    reportCandidate({
-      url: message.url,
-      content_type: message.content_type ?? null,
-      size_bytes: message.size_bytes ?? null,
-      page_url: sender.tab.url,
-      page_title: sender.tab.title ?? null,
-    });
+    reportCandidate(
+      {
+        url: message.url,
+        content_type: message.content_type ?? null,
+        size_bytes: message.size_bytes ?? null,
+        page_url: sender.tab.url,
+        page_title: sender.tab.title ?? null,
+      },
+      frame,
+    );
   }
 });
 

@@ -124,6 +124,38 @@ async fn redirects_follow_to_metadata_and_body_without_leaking_caller_headers() 
 }
 
 #[tokio::test]
+async fn redirects_to_another_origin_keep_the_agent_and_the_referring_origin() {
+    let (target, target_server) =
+        serve_once("HTTP/1.1 200 OK\r\nContent-Length: 5\r\nConnection: close\r\n\r\nhello").await;
+    let (url, server) = serve_once(&format!(
+        "HTTP/1.1 302 Found\r\nLocation: {target}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+    ))
+    .await;
+    let request = RequestContext::new(
+        url,
+        vec![
+            RequestHeader::new("User-Agent", "Browser/1.0", HeaderSensitivity::Public),
+            RequestHeader::new(
+                "Referer",
+                "https://videos.example/watch/1?token=secret",
+                HeaderSensitivity::Sensitive,
+            ),
+            RequestHeader::new("Cookie", "session=secret", HeaderSensitivity::Sensitive),
+        ],
+    );
+
+    let mut body = HttpClient::new().unwrap().open(&request).await.unwrap();
+    while body.next_chunk().await.unwrap().is_some() {}
+
+    let initial = server.await.unwrap().to_ascii_lowercase();
+    assert!(initial.contains("referer: https://videos.example/watch/1?token=secret\r\n"));
+    let redirected = target_server.await.unwrap().to_ascii_lowercase();
+    assert!(redirected.contains("user-agent: browser/1.0\r\n"));
+    assert!(redirected.contains("referer: https://videos.example/\r\n"));
+    assert!(!redirected.contains("secret"));
+}
+
+#[tokio::test]
 async fn same_origin_redirects_preserve_caller_headers() {
     let (url, server) = serve_sequence(&[
         "HTTP/1.1 307 Temporary Redirect\r\nLocation: /payload.bin\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",

@@ -43,7 +43,7 @@ pub use pairing::{
 };
 pub use protocol::{
     CaptureDownloadStatus, CapturedHeader, ClientMessage, MediaFormat, PROTOCOL_VERSION, Refusal,
-    ServerMessage, encode_server_message, parse_client_message,
+    ServerMessage, SiteHeaders, encode_server_message, parse_client_message,
 };
 pub use server::{
     CaptureEvent, CaptureHandle, CaptureServer, CatalogView, DEFAULT_PATH, FormatsResponse,

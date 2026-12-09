@@ -5,6 +5,9 @@ const MAX_SOCIAL_ITEMS = 64;
 const MAX_SOCIAL_SCALAR_CHARS = 4096;
 const YOUTUBE_POLL_MS = 500;
 const YOUTUBE_POLL_LIMIT = 30;
+const MAX_PLAYER_LISTS = 32;
+const MAX_PLAYER_FIELDS = 200;
+const MAX_PLAYER_FIELD_CHARS = 8192;
 const MEDIA_FILE_PATH =
   /\.(mp4|m4v|webm|mkv|mov|flv|avi|wmv|mpeg|mpg|3gp|ogv|mp3|m4a|aac|ogg|oga|opus|flac|wav)$/i;
 const MEDIA_SOURCE_HINT =
@@ -223,6 +226,59 @@ function installPageAgent(): void {
     }
   }
 
+  // Players often list every quality up front: KVS in `flashvars`, others as
+  // labelled <source> elements.
+  const reportedLists = new Set<string>();
+  function reportList(document: unknown): void {
+    const key = JSON.stringify(document);
+    if (reportedLists.has(key) || reportedLists.size >= MAX_PLAYER_LISTS) {
+      return;
+    }
+    reportedLists.add(key);
+    reportSource(location.href, document);
+  }
+
+  function reportPlayerLists(): void {
+    const flashvars = (window as Window & { flashvars?: unknown }).flashvars;
+    if (flashvars && typeof flashvars === 'object') {
+      const fields = Object.entries(flashvars as Record<string, unknown>)
+        .filter(
+          (entry): entry is [string, string] =>
+            typeof entry[1] === 'string' && entry[1].length <= MAX_PLAYER_FIELD_CHARS,
+        )
+        .slice(0, MAX_PLAYER_FIELDS);
+      if (fields.some(([name]) => name === 'video_url')) {
+        reportList(Object.fromEntries(fields));
+      }
+    }
+
+    if (typeof document === 'undefined') {
+      return;
+    }
+    for (const video of document.querySelectorAll('video')) {
+      const sources = [...video.querySelectorAll('source')]
+        .filter((source) => /^https?:/i.test(source.src))
+        .map((source) => {
+          const quality = (
+            source.getAttribute('title') ??
+            source.getAttribute('label') ??
+            source.dataset.quality ??
+            source.getAttribute('res') ??
+            source.getAttribute('size') ??
+            ''
+          ).trim();
+          return {
+            src: source.src,
+            ...(source.type ? { mimeType: source.type } : {}),
+            ...(quality ? { quality: /^\d+$/.test(quality) ? `${quality}p` : quality } : {}),
+          };
+        });
+      if (sources.length > 1) {
+        reportList({ sources });
+      }
+    }
+  }
+
   function reportPerformanceMedia(): void {
     if (typeof performance === 'undefined') {
       return;
@@ -253,6 +309,7 @@ function installPageAgent(): void {
   async function refreshPageMedia(): Promise<void> {
     reportPerformanceMedia();
     reportJsonScripts();
+    reportPlayerLists();
 
     if (!location.hostname.endsWith('instagram.com')) {
       return;
@@ -447,10 +504,20 @@ function installPageAgent(): void {
   reportPerformanceMedia();
   if (typeof document !== 'undefined') {
     if (document.readyState === 'loading') {
-      document.addEventListener('DOMContentLoaded', reportJsonScripts, { once: true });
+      document.addEventListener(
+        'DOMContentLoaded',
+        () => {
+          reportJsonScripts();
+          reportPlayerLists();
+        },
+        { once: true },
+      );
     } else {
       reportJsonScripts();
+      reportPlayerLists();
     }
+    // Media events do not bubble, so a capturing listener sees every player.
+    document.addEventListener('loadstart', reportPlayerLists, true);
   }
   if (typeof PerformanceObserver !== 'undefined') {
     const observer = new PerformanceObserver((list) => {

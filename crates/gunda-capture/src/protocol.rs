@@ -55,6 +55,13 @@ pub struct CapturedHeader {
     pub value: String,
 }
 
+/// Request headers the browser sends to one origin.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SiteHeaders {
+    pub origin: String,
+    pub headers: Vec<CapturedHeader>,
+}
+
 impl fmt::Debug for CapturedHeader {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("CapturedHeader")
@@ -177,6 +184,8 @@ pub enum ClientMessage {
         page_title: Option<String>,
         /// Parsed JSON, already bounded by the message limit.
         document: Value,
+        #[serde(default, skip_serializing_if = "Vec::is_empty")]
+        headers: Vec<SiteHeaders>,
     },
 
     /// Queues a captured presentation for one page.

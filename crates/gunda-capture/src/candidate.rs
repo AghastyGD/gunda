@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use url::Url;
 
 use crate::extractor::{ExtractedPresentation, MAX_VARIANTS, MediaVariant, SavedVariant};
-use crate::protocol::{CapturedHeader, Refusal};
+use crate::protocol::{CapturedHeader, Refusal, SiteHeaders};
 
 pub const DEFAULT_CAPACITY: usize = 256;
 
@@ -157,7 +157,13 @@ impl Report {
         presentation: ExtractedPresentation,
         page_url: &Url,
         page_title: Option<&str>,
+        sites: &[SiteHeaders],
     ) -> Result<Self, Refusal> {
+        let origin = presentation.url.origin();
+        let headers = sites
+            .iter()
+            .find(|site| Url::parse(&site.origin).is_ok_and(|url| url.origin() == origin))
+            .map_or(&[][..], |site| site.headers.as_slice());
         let title = presentation
             .title
             .clone()
@@ -174,7 +180,7 @@ impl Report {
         report.media_key = presentation.media_key;
         report.size_bytes = report.variants.iter().filter_map(MediaVariant::size).max();
 
-        Ok(report)
+        Ok(report.with_headers(headers))
     }
 }
 
@@ -757,7 +763,8 @@ mod tests {
             .expect("the reel is extracted")
             .remove(0);
 
-        Report::from_extracted(presentation, &page_url, page_title).expect("the report is valid")
+        Report::from_extracted(presentation, &page_url, page_title, &[])
+            .expect("the report is valid")
     }
 
     #[test]
