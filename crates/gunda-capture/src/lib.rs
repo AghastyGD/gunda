@@ -48,7 +48,9 @@ mod server;
 pub mod test_client;
 mod websocket;
 
-pub use candidate::{Candidate, CandidateId, Catalog, DEFAULT_CAPACITY, Recorded, Report};
+pub use candidate::{
+    Candidate, CandidateId, Catalog, DEFAULT_CAPACITY, RETENTION, Recorded, Report, SavedCandidate,
+};
 pub use error::CaptureError;
 pub use extractor::{ExtractedPresentation, MediaVariant, extract};
 pub use pairing::{

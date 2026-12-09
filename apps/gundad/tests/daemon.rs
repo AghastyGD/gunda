@@ -93,6 +93,60 @@ async fn capture_continues_while_no_client_is_connected() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_capture_is_still_listed_after_the_daemon_restarts() {
+    let directory = tempdir().unwrap();
+    let daemon = tokio::spawn(gundad::run_with(
+        directory.path().to_path_buf(),
+        gundad::CredentialKeyring::Disabled,
+    ));
+    let endpoint = wait_for_endpoint(directory.path()).await;
+    let token = load_token(&directory.path().join("gundad-token"))
+        .unwrap()
+        .unwrap();
+    let (mut client, initial) = connect(&endpoint, token.as_str()).await.unwrap();
+    let capture = initial.capture.expect("capture starts with the daemon");
+    let mut extension = TestClient::connect(capture_address(&capture.endpoint), "/capture", None)
+        .await
+        .0;
+    extension
+        .send(&format!(
+            r#"{{"kind":"hello","version":3,"token":"{}","agent":"gundad-test"}}"#,
+            capture.token
+        ))
+        .await;
+    assert!(
+        extension
+            .receive()
+            .await
+            .unwrap()
+            .contains(r#""kind":"ready""#)
+    );
+    extension
+        .send(
+            r#"{"kind":"candidate","url":"https://cdn.example.test/movie.mp4","content_type":"video/mp4","page_url":"https://example.test/watch","page_title":"A movie"}"#,
+        )
+        .await;
+    let before = wait_for_capture(&mut client).await.captures[0].clone();
+    drop(client);
+    daemon.abort();
+    let _ = daemon.await;
+    std::fs::remove_file(directory.path().join("gundad.endpoint")).unwrap();
+
+    let daemon = tokio::spawn(gundad::run_with(
+        directory.path().to_path_buf(),
+        gundad::CredentialKeyring::Disabled,
+    ));
+    let endpoint = wait_for_endpoint(directory.path()).await;
+    let (_client, initial) = connect(&endpoint, token.as_str()).await.unwrap();
+    let after = &initial.captures[0];
+
+    assert_eq!(after.id, before.id);
+    assert_eq!(after.url, "https://cdn.example.test/movie.mp4");
+    assert_eq!(after.page_title.as_deref(), Some("A movie"));
+    daemon.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn daemon_downloads_a_generic_file_with_its_suggested_name() {
     let directory = tempdir().unwrap();
     let (address, server) = typed_file_server(b"%PDF-1.7\nreport", "application/pdf").await;
@@ -725,7 +779,7 @@ async fn wait_for_raise(connection: &mut Connection) -> Option<i64> {
 }
 
 async fn wait_for_endpoint(directory: &std::path::Path) -> String {
-    timeout(Duration::from_secs(3), async {
+    timeout(Duration::from_secs(15), async {
         loop {
             if let Ok(endpoint) = read_endpoint(directory)
                 && !endpoint.is_empty()

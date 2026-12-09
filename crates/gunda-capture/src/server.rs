@@ -18,7 +18,7 @@
 use std::net::{Ipv4Addr, SocketAddr};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
@@ -29,7 +29,9 @@ use url::Url;
 
 use gunda_core::download::ResourceKind;
 
-use crate::candidate::{Candidate, CandidateId, Catalog, DEFAULT_CAPACITY, Recorded, Report};
+use crate::candidate::{
+    Candidate, CandidateId, Catalog, DEFAULT_CAPACITY, Recorded, Report, SavedCandidate,
+};
 use crate::error::CaptureError;
 use crate::extractor;
 use crate::pairing::PairingToken;
@@ -56,6 +58,8 @@ const SUBMISSION_CAPACITY: usize = 64;
 
 /// How many instructions may be waiting for the listener.
 const COMMAND_CAPACITY: usize = 16;
+
+const EXPIRY_INTERVAL: Duration = Duration::from_secs(10 * 60);
 
 /// The origin schemes a browser extension uses.
 const EXTENSION_SCHEMES: [&str; 3] = [
@@ -269,14 +273,26 @@ impl CaptureServer {
         Ok((server, handle))
     }
 
+    /// Starts from candidates saved by an earlier run.
+    pub fn restore(&mut self, saved: Vec<SavedCandidate>) {
+        self.catalog.restore(saved, SystemTime::now());
+        self.publish();
+    }
+
     /// Serves connections until every [`CaptureHandle`] is dropped.
     pub async fn run(mut self) {
         let started = Instant::now();
         let mut connections: Vec<Connection> = Vec::new();
         let (submissions, mut reports) = mpsc::channel::<Submission>(SUBMISSION_CAPACITY);
+        let mut expiry = tokio::time::interval(EXPIRY_INTERVAL);
 
         loop {
             tokio::select! {
+                _ = expiry.tick() => {
+                    if self.catalog.expire(SystemTime::now()) {
+                        self.publish();
+                    }
+                }
                 accepted = self.listener.accept() => match accepted {
                     Ok((stream, peer)) => {
                         connections.retain(|connection| !connection.task.is_finished());

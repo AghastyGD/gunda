@@ -93,6 +93,11 @@ impl SqliteDownloadRepository {
     pub fn credential_store(&self) -> crate::SqliteCredentialStore {
         crate::SqliteCredentialStore::new(self.pool.clone())
     }
+
+    #[must_use]
+    pub fn capture_store(&self) -> crate::SqliteCaptureStore {
+        crate::SqliteCaptureStore::new(self.pool.clone())
+    }
 }
 
 impl DownloadRepository for SqliteDownloadRepository {

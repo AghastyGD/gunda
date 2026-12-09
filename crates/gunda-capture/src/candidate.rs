@@ -5,16 +5,26 @@
 //! strict: a bad URL or a single stream segment is refused with a typed reason
 //! instead of being handed to the download engine to fail later.
 
-use std::time::Instant;
+use std::cmp::Reverse;
+use std::collections::HashSet;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use gunda_core::download::{DownloadOrigin, HeaderSensitivity, RequestHeader, ResourceKind};
+use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::extractor::{ExtractedPresentation, MediaVariant};
+use crate::extractor::{ExtractedPresentation, MAX_VARIANTS, MediaVariant, SavedVariant};
 use crate::protocol::{CapturedHeader, Refusal};
 
 /// How many candidates are kept before the oldest is evicted.
 pub const DEFAULT_CAPACITY: usize = 256;
+
+/// How long a candidate stays after it was last reported.
+pub const RETENTION: Duration = Duration::from_secs(24 * 60 * 60);
+
+const MAX_SAVED_RECORD_BYTES: usize = 256 * 1024;
+
+const MAX_MEDIA_KEY_BYTES: usize = 128;
 
 /// Largest page title kept, in characters.
 const MAX_TITLE_CHARS: usize = 200;
@@ -188,9 +198,33 @@ pub struct Candidate {
     variants: Vec<MediaVariant>,
     media_key: Option<String>,
     headers: Vec<RequestHeader>,
-    first_seen: Instant,
-    last_seen: Instant,
+    first_seen: SystemTime,
+    last_seen: SystemTime,
     seen: u32,
+}
+
+/// A candidate as written to disk, without its request headers.
+#[derive(Serialize, Deserialize)]
+struct SavedRecord {
+    url: String,
+    content_type: Option<String>,
+    size_bytes: Option<u64>,
+    page_url: String,
+    page_title: Option<String>,
+    filename: Option<String>,
+    variants: Vec<SavedVariant>,
+    media_key: Option<String>,
+    first_seen: u64,
+    last_seen: u64,
+    seen: u32,
+}
+
+/// A candidate read back from disk, with headers its owner decrypted.
+#[derive(Debug, Clone)]
+pub struct SavedCandidate {
+    pub id: CandidateId,
+    pub record: String,
+    pub headers: Vec<CapturedHeader>,
 }
 
 impl Candidate {
@@ -273,18 +307,82 @@ impl Candidate {
     }
 
     #[must_use]
-    pub const fn first_seen(&self) -> Instant {
+    pub const fn first_seen(&self) -> SystemTime {
         self.first_seen
     }
 
     #[must_use]
-    pub const fn last_seen(&self) -> Instant {
+    pub const fn last_seen(&self) -> SystemTime {
         self.last_seen
     }
 
     #[must_use]
     pub const fn seen(&self) -> u32 {
         self.seen
+    }
+
+    /// The candidate without its request headers, for [`Catalog::restore`].
+    #[must_use]
+    pub fn saved_record(&self) -> String {
+        let record = SavedRecord {
+            url: self.url.to_string(),
+            content_type: self.content_type.clone(),
+            size_bytes: self.size_bytes,
+            page_url: self.page_url.to_string(),
+            page_title: self.page_title.clone(),
+            filename: self.filename.clone(),
+            variants: self.variants.iter().map(MediaVariant::saved).collect(),
+            media_key: self.media_key.clone(),
+            first_seen: unix_seconds(self.first_seen),
+            last_seen: unix_seconds(self.last_seen),
+            seen: self.seen,
+        };
+        serde_json::to_string(&record).unwrap_or_default()
+    }
+
+    // A saved record is read from disk, so it is validated like a new report.
+    fn restore(saved: SavedCandidate) -> Option<Self> {
+        if saved.record.len() > MAX_SAVED_RECORD_BYTES {
+            return None;
+        }
+        let record: SavedRecord = serde_json::from_str(&saved.record).ok()?;
+        let report = Report::new(
+            &record.url,
+            record.content_type.as_deref(),
+            &record.page_url,
+            record.page_title.as_deref(),
+        )
+        .ok()?
+        .with_headers(&saved.headers)
+        .with_filename(record.filename.as_deref())
+        .with_size_bytes(record.size_bytes);
+        let media_key = record.media_key.filter(|key| {
+            !key.is_empty()
+                && key.len() <= MAX_MEDIA_KEY_BYTES
+                && !key.chars().any(char::is_control)
+        });
+
+        Some(Self {
+            id: saved.id,
+            url: report.url,
+            kind: report.kind,
+            content_type: report.content_type,
+            size_bytes: report.size_bytes,
+            page_url: report.page_url,
+            page_title: report.page_title,
+            filename: report.filename,
+            variants: record
+                .variants
+                .into_iter()
+                .take(MAX_VARIANTS)
+                .filter_map(MediaVariant::restore)
+                .collect(),
+            media_key,
+            headers: report.headers,
+            first_seen: UNIX_EPOCH + Duration::from_secs(record.first_seen),
+            last_seen: UNIX_EPOCH + Duration::from_secs(record.last_seen),
+            seen: record.seen.max(1),
+        })
     }
 }
 
@@ -325,7 +423,7 @@ impl Catalog {
     /// candidate: it updates that candidate's content type, last-seen time, and
     /// report count.
     pub fn record(&mut self, report: Report) -> Recorded {
-        let now = Instant::now();
+        let now = SystemTime::now();
 
         if let Some(existing) = self
             .candidates
@@ -434,6 +532,52 @@ impl Catalog {
     pub fn clear(&mut self) {
         self.candidates.clear();
     }
+
+    /// Replaces the catalog with saved candidates, dropping invalid or expired ones.
+    pub fn restore(&mut self, saved: Vec<SavedCandidate>, now: SystemTime) {
+        let mut candidates: Vec<Candidate> = saved
+            .into_iter()
+            .filter_map(Candidate::restore)
+            .filter(|candidate| !expired(candidate, now))
+            // A time ahead of the clock would never expire.
+            .map(|mut candidate| {
+                candidate.last_seen = candidate.last_seen.min(now);
+                candidate.first_seen = candidate.first_seen.min(candidate.last_seen);
+                candidate
+            })
+            .collect();
+        candidates.sort_by_key(|candidate| Reverse(candidate.last_seen));
+        let mut urls = HashSet::new();
+        candidates.retain(|candidate| urls.insert(candidate.url.clone()));
+        candidates.truncate(self.capacity);
+
+        self.next_id = candidates
+            .iter()
+            .map(|candidate| candidate.id.saturating_add(1))
+            .max()
+            .unwrap_or(0);
+        self.candidates = candidates;
+    }
+
+    /// Removes candidates last reported more than [`RETENTION`] ago.
+    ///
+    /// Returns whether anything was removed.
+    pub fn expire(&mut self, now: SystemTime) -> bool {
+        let before = self.candidates.len();
+        self.candidates.retain(|candidate| !expired(candidate, now));
+
+        self.candidates.len() != before
+    }
+}
+
+fn expired(candidate: &Candidate, now: SystemTime) -> bool {
+    now.duration_since(candidate.last_seen)
+        .is_ok_and(|age| age > RETENTION)
+}
+
+fn unix_seconds(time: SystemTime) -> u64 {
+    time.duration_since(UNIX_EPOCH)
+        .map_or(0, |since| since.as_secs())
 }
 
 /// Removes notification counts and site suffixes from a social tab title.
@@ -611,7 +755,9 @@ mod tests {
     use serde_json::json;
     use url::Url;
 
-    use super::{Catalog, DEFAULT_CAPACITY, Report, site_page_title};
+    use std::time::{Duration, SystemTime};
+
+    use super::{Catalog, DEFAULT_CAPACITY, RETENTION, Report, SavedCandidate, site_page_title};
     use crate::extractor::extract;
     use crate::protocol::{CapturedHeader, Refusal};
 
@@ -1006,5 +1152,121 @@ mod tests {
 
         assert_eq!(page_url.as_str(), "https://example.com/watch");
         assert_eq!(page_title.as_deref(), Some("A movie"));
+    }
+
+    fn saved(catalog: &Catalog) -> Vec<SavedCandidate> {
+        catalog
+            .candidates()
+            .iter()
+            .map(|candidate| SavedCandidate {
+                id: candidate.id(),
+                record: candidate.saved_record(),
+                headers: candidate
+                    .request_headers()
+                    .iter()
+                    .map(|kept| header(kept.name(), kept.value()))
+                    .collect(),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn a_saved_candidate_comes_back_with_its_qualities_and_session() {
+        let mut catalog = Catalog::new(DEFAULT_CAPACITY);
+        catalog.record(
+            facebook_report(Some("A cat video | Facebook"))
+                .with_headers(&[header("Cookie", "session=abc")]),
+        );
+        let original = catalog.candidates()[0].clone();
+
+        let mut restarted = Catalog::new(DEFAULT_CAPACITY);
+        restarted.restore(saved(&catalog), SystemTime::now());
+
+        let restored = &restarted.candidates()[0];
+        assert_eq!(restored.id(), original.id());
+        assert_eq!(restored.url(), original.url());
+        assert_eq!(restored.page_title(), original.page_title());
+        assert_eq!(restored.media_key(), original.media_key());
+        assert_eq!(restored.variants(), original.variants());
+        assert_eq!(restored.request_headers(), original.request_headers());
+    }
+
+    #[test]
+    fn a_new_report_after_a_restore_does_not_reuse_an_id() {
+        let mut catalog = Catalog::new(DEFAULT_CAPACITY);
+        let first = catalog.record(
+            Report::new(
+                "https://cdn.example/a.mp4",
+                None,
+                "https://example.com/a",
+                None,
+            )
+            .expect("valid report"),
+        );
+
+        let mut restarted = Catalog::new(DEFAULT_CAPACITY);
+        restarted.restore(saved(&catalog), SystemTime::now());
+        let second = restarted.record(
+            Report::new(
+                "https://cdn.example/b.mp4",
+                None,
+                "https://example.com/b",
+                None,
+            )
+            .expect("valid report"),
+        );
+
+        assert_ne!(first.id, second.id);
+    }
+
+    #[test]
+    fn expired_or_tampered_saved_candidates_are_dropped() {
+        let mut catalog = Catalog::new(DEFAULT_CAPACITY);
+        catalog.record(
+            Report::new(
+                "https://cdn.example/a.mp4",
+                None,
+                "https://example.com/a",
+                None,
+            )
+            .expect("valid report"),
+        );
+        let mut saved = saved(&catalog);
+        let tampered = SavedCandidate {
+            id: 7,
+            record: saved[0]
+                .record
+                .replace("https://cdn.example/a.mp4", "file:///etc/passwd"),
+            headers: Vec::new(),
+        };
+        saved.push(tampered);
+
+        let mut restarted = Catalog::new(DEFAULT_CAPACITY);
+        restarted.restore(saved.clone(), SystemTime::now());
+        assert_eq!(restarted.len(), 1);
+
+        restarted.restore(
+            saved,
+            SystemTime::now() + RETENTION + Duration::from_secs(1),
+        );
+        assert!(restarted.is_empty());
+    }
+
+    #[test]
+    fn candidates_expire_a_day_after_their_last_report() {
+        let mut catalog = Catalog::new(DEFAULT_CAPACITY);
+        catalog.record(
+            Report::new(
+                "https://cdn.example/a.mp4",
+                None,
+                "https://example.com/a",
+                None,
+            )
+            .expect("valid report"),
+        );
+
+        assert!(!catalog.expire(SystemTime::now()));
+        assert!(catalog.expire(SystemTime::now() + RETENTION + Duration::from_secs(1)));
+        assert!(catalog.is_empty());
     }
 }
