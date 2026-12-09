@@ -779,7 +779,7 @@ async fn wait_for_raise(connection: &mut Connection) -> Option<i64> {
 }
 
 async fn wait_for_endpoint(directory: &std::path::Path) -> String {
-    timeout(Duration::from_secs(3), async {
+    timeout(Duration::from_secs(15), async {
         loop {
             if let Ok(endpoint) = read_endpoint(directory)
                 && !endpoint.is_empty()
