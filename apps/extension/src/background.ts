@@ -9,6 +9,7 @@ const DEDUP_WINDOW_MS = 10 * 60 * 1000;
 const DEDUP_LIMIT = 2048;
 const BROWSER_DOWNLOAD_FEATURE = 'browser_download';
 const BROWSER_SESSION_FEATURE = 'browser_session';
+const PLAYBACK_SESSION_FEATURE = 'playback_session';
 const USE_BROWSER_SESSION_KEY = 'use_browser_session';
 const BROWSER_DOWNLOAD_TIMEOUT_MS = 6000;
 const HANDLED_DOWNLOAD_TTL_MS = 60 * 1000;
@@ -30,6 +31,11 @@ const PINNED_HEADERS_LIMIT = 32;
 const SITE_HEADERS = new Set(['cookie', 'user-agent']);
 const SITE_HEADERS_LIMIT = 256;
 const MAX_SOURCE_SITES = 8;
+// A player sends a request every few seconds; one now and then keeps the daemon current.
+const PLAYBACK_SESSION_INTERVAL_MS = 15 * 1000;
+const PLAYBACK_SESSION_LIMIT = 64;
+const MAX_PLAYBACK_SESSION_BYTES = 64 * 1024;
+const PLAYBACK_HOST = /^[a-z0-9-]+(\.[a-z0-9-]+)*\.googlevideo\.com$/i;
 
 let connection: WebSocket | null = null;
 // Pairing is read asynchronously, so a second connect() during the read would
@@ -621,6 +627,69 @@ function reportSource(
   }
 
   enqueue(message);
+}
+
+// Memory only: the body carries the player's attestation, so it is never queued.
+const sentPlaybackSessions = new Map<string, number>();
+
+function reportPlaybackSession(details: chrome.webRequest.OnBeforeRequestDetails): void {
+  if (
+    details.method !== 'POST' ||
+    details.tabId < 0 ||
+    !useBrowserSession ||
+    !serverFeatures.has(PLAYBACK_SESSION_FEATURE) ||
+    !greeted ||
+    connection?.readyState !== WebSocket.OPEN
+  ) {
+    return;
+  }
+  let url: URL;
+  try {
+    url = new URL(details.url);
+  } catch {
+    return;
+  }
+  if (
+    url.protocol !== 'https:' ||
+    !PLAYBACK_HOST.test(url.hostname) ||
+    url.pathname !== '/videoplayback' ||
+    url.searchParams.get('sabr') !== '1'
+  ) {
+    return;
+  }
+  const chunks = (details.requestBody?.raw ?? []).flatMap((part) =>
+    part.bytes ? [new Uint8Array(part.bytes)] : [],
+  );
+  const length = chunks.reduce((total, chunk) => total + chunk.byteLength, 0);
+  if (length === 0 || length > MAX_PLAYBACK_SESSION_BYTES) {
+    return;
+  }
+
+  // Each video has its own id, so a feed that moves on is reported at once.
+  const key = `${details.tabId} ${url.searchParams.get('id') ?? ''}`;
+  const now = Date.now();
+  if (now - (sentPlaybackSessions.get(key) ?? 0) < PLAYBACK_SESSION_INTERVAL_MS) {
+    return;
+  }
+  sentPlaybackSessions.delete(key);
+  sentPlaybackSessions.set(key, now);
+  while (sentPlaybackSessions.size > PLAYBACK_SESSION_LIMIT) {
+    const oldest = sentPlaybackSessions.keys().next().value;
+    if (oldest === undefined) {
+      break;
+    }
+    sentPlaybackSessions.delete(oldest);
+  }
+
+  let binary = '';
+  for (const chunk of chunks) {
+    for (const byte of chunk) {
+      binary += String.fromCharCode(byte);
+    }
+  }
+  connection.send(
+    JSON.stringify({ kind: 'playback_session', url: details.url, body: btoa(binary) }),
+  );
 }
 
 function finishDownloadRequest(response: DownloadResponse): void {
@@ -1666,6 +1735,15 @@ chrome.webRequest.onResponseStarted.addListener(
     types: ['media', 'xmlhttprequest', 'other', 'object', 'sub_frame'],
   },
   ['responseHeaders'],
+);
+
+chrome.webRequest.onBeforeRequest.addListener(
+  (details) => {
+    reportPlaybackSession(details);
+    return undefined;
+  },
+  { urls: ['https://*.googlevideo.com/videoplayback*'], types: ['xmlhttprequest', 'other'] },
+  ['requestBody'],
 );
 
 chrome.webRequest.onSendHeaders.addListener(

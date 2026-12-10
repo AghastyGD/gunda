@@ -26,6 +26,10 @@ const MAX_MEDIA_ID_BYTES: usize = 64;
 
 const MAX_SAVED_TEXT_BYTES: usize = 256;
 
+const MAX_STREAM_FORMATS: usize = 48;
+
+const MAX_XTAGS_BYTES: usize = 40;
+
 /// One directly downloadable quality of a presentation.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MediaVariant {
@@ -146,6 +150,129 @@ impl MediaVariant {
     }
 }
 
+/// A format a player streams over SABR, named by its itag instead of a URL.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StreamFormat {
+    itag: i32,
+    last_modified: u64,
+    xtags: Option<String>,
+    content_type: String,
+    width: Option<u32>,
+    height: Option<u32>,
+    bitrate: Option<u64>,
+    size: Option<u64>,
+    label: Option<String>,
+    main_audio: bool,
+}
+
+impl StreamFormat {
+    #[must_use]
+    pub const fn itag(&self) -> i32 {
+        self.itag
+    }
+
+    #[must_use]
+    pub const fn last_modified(&self) -> u64 {
+        self.last_modified
+    }
+
+    #[must_use]
+    pub fn xtags(&self) -> Option<&str> {
+        self.xtags.as_deref()
+    }
+
+    #[must_use]
+    pub fn content_type(&self) -> &str {
+        &self.content_type
+    }
+
+    #[must_use]
+    pub fn codecs(&self) -> Option<String> {
+        codecs_from_mime(&self.content_type)
+    }
+
+    #[must_use]
+    pub fn is_video(&self) -> bool {
+        self.content_type.starts_with("video/")
+    }
+
+    #[must_use]
+    pub const fn resolution(&self) -> Option<(u32, u32)> {
+        match (self.width, self.height) {
+            (Some(width), Some(height)) => Some((width, height)),
+            _ => None,
+        }
+    }
+
+    #[must_use]
+    pub const fn bitrate(&self) -> Option<u64> {
+        self.bitrate
+    }
+
+    #[must_use]
+    pub const fn size(&self) -> Option<u64> {
+        self.size
+    }
+
+    #[must_use]
+    pub fn label(&self) -> Option<&str> {
+        self.label.as_deref()
+    }
+
+    /// Whether this is the original sound, not a dub or a normalized mix.
+    #[must_use]
+    pub const fn is_main_audio(&self) -> bool {
+        self.main_audio
+    }
+
+    fn read(object: &Map<String, Value>) -> Option<Self> {
+        let content_type = string_field(object, &["mimeType"])?;
+        if !(content_type.starts_with("video/mp4") || content_type.starts_with("audio/mp4")) {
+            return None;
+        }
+        let audio_track = object.get("audioTrack").and_then(Value::as_object);
+        let format = Self {
+            itag: i32::try_from(integer_field(object, &["itag"])?).ok()?,
+            last_modified: integer_field(object, &["lastModified"])?,
+            xtags: string_field(object, &["xtags"]),
+            content_type,
+            width: integer_field(object, &["width"]).and_then(|value| u32::try_from(value).ok()),
+            height: integer_field(object, &["height"]).and_then(|value| u32::try_from(value).ok()),
+            bitrate: integer_field(object, &["bitrate"]),
+            size: integer_field(object, &["contentLength"]),
+            label: string_field(object, &["qualityLabel"]),
+            main_audio: object.get("isDrc").and_then(Value::as_bool) != Some(true)
+                && audio_track
+                    .and_then(|track| track.get("audioIsDefault"))
+                    .and_then(Value::as_bool)
+                    != Some(false),
+        };
+        format.valid().then_some(format)
+    }
+
+    fn valid(&self) -> bool {
+        let text = |value: &str| {
+            value.len() <= MAX_SAVED_TEXT_BYTES && !value.chars().any(char::is_control)
+        };
+        text(&self.content_type)
+            && self.label.as_deref().is_none_or(text)
+            && self.xtags.as_deref().is_none_or(|xtags| {
+                xtags.len() <= MAX_XTAGS_BYTES
+                    && xtags.bytes().all(|byte| {
+                        byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'=')
+                    })
+            })
+    }
+
+    pub(crate) fn restore(formats: Vec<Self>) -> Vec<Self> {
+        formats
+            .into_iter()
+            .take(MAX_STREAM_FORMATS)
+            .filter(Self::valid)
+            .collect()
+    }
+}
+
 /// One presentation found in a captured page document.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ExtractedPresentation {
@@ -153,6 +280,7 @@ pub struct ExtractedPresentation {
     pub(crate) content_type: Option<String>,
     pub(crate) title: Option<String>,
     pub(crate) variants: Vec<MediaVariant>,
+    pub(crate) formats: Vec<StreamFormat>,
     pub(crate) media_key: Option<String>,
 }
 
@@ -170,6 +298,12 @@ impl ExtractedPresentation {
     #[must_use]
     pub fn variants(&self) -> &[MediaVariant] {
         &self.variants
+    }
+
+    /// Formats streamed over SABR from the page's player.
+    #[must_use]
+    pub fn formats(&self) -> &[StreamFormat] {
+        &self.formats
     }
 
     /// The site's identifier for the post this media belongs to.
@@ -457,19 +591,23 @@ impl<'a> Collector<'a> {
             manifest = variants.into_iter().next();
         }
 
+        // Formats without a URL are only streamed over SABR.
+        let streamed = manifest.is_none() && streaming.contains_key("serverAbrStreamingUrl");
         let mut variants = Vec::new();
+        let mut streamed_formats = Vec::new();
         for name in ["formats", "adaptiveFormats"] {
             if let Some(formats) = streaming.get(name).and_then(Value::as_array) {
                 for format in formats {
-                    if let Some(format) = format.as_object() {
+                    let Some(format) = format.as_object() else {
+                        continue;
+                    };
+                    if format.get("url").is_some() {
                         add_variant(&mut variants, format.get("url"), None, format);
+                    } else if streamed && streamed_formats.len() < MAX_STREAM_FORMATS {
+                        streamed_formats.extend(StreamFormat::read(format));
                     }
                 }
             }
-        }
-
-        if variants.is_empty() && manifest.is_none() {
-            return;
         }
 
         let title = details
@@ -477,6 +615,27 @@ impl<'a> Collector<'a> {
             .and_then(Value::as_str)
             .map(clean_title)
             .filter(|title| !title.is_empty());
+
+        if let Some(watch) = details
+            .and_then(watch_url)
+            .filter(|_| !streamed_formats.is_empty())
+        {
+            let builder = self
+                .presentations
+                .entry(watch.as_str().to_owned())
+                .or_default();
+            builder.title = builder.title.take().or(title);
+            builder.stream_url = Some(watch);
+            builder.formats = streamed_formats;
+            for variant in variants {
+                builder.add_variant(variant);
+            }
+            return;
+        }
+
+        if variants.is_empty() && manifest.is_none() {
+            return;
+        }
         self.add_presentation(object, variants, manifest, title);
     }
 
@@ -713,6 +872,8 @@ impl<'a> Collector<'a> {
 struct PresentationBuilder {
     variants: Vec<MediaVariant>,
     manifest: Option<MediaVariant>,
+    stream_url: Option<Url>,
+    formats: Vec<StreamFormat>,
     title: Option<String>,
     media_key: Option<String>,
 }
@@ -742,6 +903,17 @@ impl PresentationBuilder {
                 content_type: manifest.content_type,
                 title: self.title,
                 variants: self.variants,
+                formats: Vec::new(),
+                media_key: self.media_key,
+            });
+        }
+        if let Some(url) = self.stream_url {
+            return Some(ExtractedPresentation {
+                url,
+                content_type: None,
+                title: self.title,
+                variants: self.variants,
+                formats: self.formats,
                 media_key: self.media_key,
             });
         }
@@ -761,6 +933,7 @@ impl PresentationBuilder {
             content_type: best.content_type,
             title: self.title,
             variants: self.variants,
+            formats: Vec::new(),
             media_key: self.media_key,
         })
     }
@@ -902,6 +1075,19 @@ fn media_path(url: Option<&Url>) -> bool {
                     .is_some_and(|(_, actual)| actual.eq_ignore_ascii_case(extension))
             })
         })
+}
+
+// A watch page names the video the same way however the player was reached.
+fn watch_url(details: &Map<String, Value>) -> Option<Url> {
+    let id = details.get("videoId")?.as_str()?;
+    if id.len() != 11
+        || !id
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
+    {
+        return None;
+    }
+    Url::parse(&format!("https://www.youtube.com/watch?v={id}")).ok()
 }
 
 fn presentation_key(object: &Map<String, Value>) -> Option<String> {
@@ -1484,6 +1670,71 @@ mod tests {
                 .and_then(MediaVariant::size),
             Some(345_678)
         );
+    }
+
+    #[test]
+    fn a_youtube_video_streamed_over_sabr_lists_its_mp4_formats() {
+        let document = json!({
+            "videoDetails": {"videoId": "mz4XhvHKaAE", "title": "A short"},
+            "streamingData": {
+                "serverAbrStreamingUrl": "https://rr1---sn-a.googlevideo.com/videoplayback?sabr=1",
+                "adaptiveFormats": [
+                    {
+                        "itag": 137,
+                        "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+                        "width": 1080,
+                        "height": 1920,
+                        "lastModified": "1700000000000137",
+                        "contentLength": "2000",
+                        "qualityLabel": "1080p"
+                    },
+                    {
+                        "itag": 248,
+                        "mimeType": "video/webm; codecs=\"vp9\"",
+                        "lastModified": "1700000000000248"
+                    },
+                    {
+                        "itag": 140,
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "lastModified": "1700000000000140",
+                        "xtags": "CggKA2RyYxIBMQ",
+                        "isDrc": true
+                    },
+                    {
+                        "itag": 140,
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "lastModified": "1700000000000140",
+                        "contentLength": "300"
+                    }
+                ]
+            }
+        });
+
+        let presentations = extract(
+            &page("https://www.youtube.com/shorts/mz4XhvHKaAE"),
+            &page("https://www.youtube.com/youtubei/v1/player"),
+            &document,
+        )
+        .expect("YouTube media is extracted");
+
+        assert_eq!(presentations.len(), 1);
+        let presentation = &presentations[0];
+        assert_eq!(
+            presentation.url().as_str(),
+            "https://www.youtube.com/watch?v=mz4XhvHKaAE"
+        );
+        assert_eq!(presentation.title(), Some("A short"));
+        let formats: Vec<_> = presentation
+            .formats()
+            .iter()
+            .map(|format| (format.itag(), format.is_video(), format.is_main_audio()))
+            .collect();
+        assert_eq!(
+            formats,
+            [(137, true, true), (140, false, false), (140, false, true)]
+        );
+        assert_eq!(presentation.formats()[0].resolution(), Some((1080, 1920)));
+        assert_eq!(presentation.formats()[0].size(), Some(2000));
     }
 
     #[test]

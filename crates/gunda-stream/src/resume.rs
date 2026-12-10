@@ -4,12 +4,19 @@ use std::future::Future;
 use std::pin::Pin;
 
 use gunda_core::application::RepositoryError;
-use gunda_core::download::DownloadId;
+use gunda_core::download::{DownloadId, ExecutionSelection};
 use url::Url;
 
 use crate::plan::{StreamKind, TrackPlan};
 
 pub const FINGERPRINT_LEN: usize = 16;
+
+// YouTube's CDN keeps parameters in path pairs such as `/itag/137/sig/...`.
+// The signature, expiry, client address and edge node change between fetches
+// of the same media, so only these keys identify it.
+const GOOGLEVIDEO_IDENTITY: [&str; 11] = [
+    "id", "itag", "source", "playlist", "file", "sq", "gosq", "govp", "begin", "len", "range",
+];
 
 /// Stable identity of the ordered resources a resume checkpoint belongs to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -49,6 +56,17 @@ impl PlanFingerprint {
         Self(hash.finish())
     }
 
+    /// Hashes a selection that names its media without a manifest.
+    #[must_use]
+    pub(crate) fn of_selection(engine: &[u8], selection: &ExecutionSelection) -> Self {
+        let mut hash = Fnv128::new();
+        hash.write(engine);
+        hash.write(b"\0");
+        hash.write(selection.as_str().as_bytes());
+
+        Self(hash.finish())
+    }
+
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; FINGERPRINT_LEN] {
         &self.0
@@ -66,6 +84,7 @@ impl PlanFingerprint {
 pub struct TrackCheckpoint {
     next_resource: usize,
     durable_bytes: u64,
+    position_ms: u64,
 }
 
 impl TrackCheckpoint {
@@ -74,7 +93,15 @@ impl TrackCheckpoint {
         Self {
             next_resource,
             durable_bytes,
+            position_ms: 0,
         }
+    }
+
+    /// Media time the stored bytes reach, for engines that resume by time.
+    #[must_use]
+    pub const fn with_position_ms(mut self, position_ms: u64) -> Self {
+        self.position_ms = position_ms;
+        self
     }
 
     #[must_use]
@@ -90,6 +117,11 @@ impl TrackCheckpoint {
     #[must_use]
     pub const fn durable_bytes(&self) -> u64 {
         self.durable_bytes
+    }
+
+    #[must_use]
+    pub const fn position_ms(&self) -> u64 {
+        self.position_ms
     }
 }
 
@@ -133,6 +165,7 @@ impl StreamResumeState {
 
         if checkpoint.next_resource() < current.next_resource()
             || checkpoint.durable_bytes() < current.durable_bytes()
+            || checkpoint.position_ms() < current.position_ms()
         {
             return Err(InvalidStreamResumeState);
         }
@@ -245,6 +278,14 @@ impl<S: StreamResumeStore> ResumePersistence for S {
 }
 
 fn hash_url(hash: &mut Fnv128, url: &Url) {
+    if url
+        .host_str()
+        .is_some_and(|host| host.ends_with(".googlevideo.com"))
+    {
+        hash_googlevideo_url(hash, url);
+        return;
+    }
+
     hash.write(url.scheme().as_bytes());
     hash.write(b"://");
     hash.write(url.host_str().unwrap_or_default().as_bytes());
@@ -261,6 +302,45 @@ fn hash_url(hash: &mut Fnv128, url: &Url) {
     query.sort_unstable();
 
     for (name, value) in query {
+        hash.write(b"?");
+        hash.write(name.as_bytes());
+        hash.write(b"=");
+        hash.write(value.as_bytes());
+    }
+}
+
+fn hash_googlevideo_url(hash: &mut Fnv128, url: &Url) {
+    hash.write(b"googlevideo");
+
+    let segments: Vec<&str> = url
+        .path_segments()
+        .map(Iterator::collect)
+        .unwrap_or_default();
+    let pairs_start = segments
+        .iter()
+        .position(|segment| matches!(*segment, "id" | "expire"))
+        .unwrap_or(segments.len());
+    let (route, rest) = segments.split_at(pairs_start);
+
+    for segment in route {
+        hash.write(b"/");
+        hash.write(segment.as_bytes());
+    }
+
+    let mut identity: Vec<(String, String)> = rest
+        .chunks(2)
+        .map(|pair| {
+            (
+                pair[0].to_owned(),
+                pair.get(1).copied().unwrap_or_default().to_owned(),
+            )
+        })
+        .chain(url.query_pairs().into_owned())
+        .filter(|(name, _)| GOOGLEVIDEO_IDENTITY.contains(&name.as_str()))
+        .collect();
+    identity.sort_unstable();
+
+    for (name, value) in identity {
         hash.write(b"?");
         hash.write(name.as_bytes());
         hash.write(b"=");
@@ -386,6 +466,50 @@ mod tests {
         assert_ne!(
             PlanFingerprint::of(&first, &manifest),
             PlanFingerprint::of(&second, &manifest)
+        );
+    }
+
+    fn youtube_segment(edge: &str, signature: &str, sequence: u32) -> TrackPlan {
+        let url = format!(
+            "https://{edge}.googlevideo.com/videoplayback/id/13fb/itag/229/source/youtube/\
+             expire/{signature}/ip/1.2.3.4/mt/{signature}/sig/{signature}/lsig/{signature}/\
+             playlist/index.m3u8/govp/{sequence}/gosq/{sequence}/file/seg.ts"
+        );
+        TrackPlan::new(
+            StreamKind::Hls,
+            vec![StreamResource::new(Url::parse(&url).unwrap(), None)],
+            None,
+            None,
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn a_refetched_youtube_playlist_keeps_the_same_fingerprint() {
+        let manifest = Url::parse(
+            "https://manifest.googlevideo.com/api/manifest/hls_variant/expire/1/ei/a/id/13fb/sig/x",
+        )
+        .unwrap();
+        let refreshed = Url::parse(
+            "https://manifest.googlevideo.com/api/manifest/hls_variant/expire/2/ei/b/id/13fb/sig/y",
+        )
+        .unwrap();
+
+        assert_eq!(
+            PlanFingerprint::of(&youtube_segment("rr2---sn-a", "one", 1), &manifest),
+            PlanFingerprint::of(&youtube_segment("rr5---sn-b", "two", 1), &refreshed)
+        );
+    }
+
+    #[test]
+    fn another_youtube_segment_changes_the_fingerprint() {
+        let manifest =
+            Url::parse("https://manifest.googlevideo.com/api/manifest/hls_variant/id/13fb")
+                .unwrap();
+
+        assert_ne!(
+            PlanFingerprint::of(&youtube_segment("rr2---sn-a", "one", 1), &manifest),
+            PlanFingerprint::of(&youtube_segment("rr2---sn-a", "one", 2), &manifest)
         );
     }
 

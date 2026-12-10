@@ -9,7 +9,9 @@ use gunda_core::download::{DownloadOrigin, HeaderSensitivity, RequestHeader, Res
 use serde::{Deserialize, Serialize};
 use url::Url;
 
-use crate::extractor::{ExtractedPresentation, MAX_VARIANTS, MediaVariant, SavedVariant};
+use crate::extractor::{
+    ExtractedPresentation, MAX_VARIANTS, MediaVariant, SavedVariant, StreamFormat,
+};
 use crate::protocol::{CapturedHeader, Refusal, SiteHeaders};
 
 pub const DEFAULT_CAPACITY: usize = 256;
@@ -57,6 +59,7 @@ pub struct Report {
     page_title: Option<String>,
     filename: Option<String>,
     variants: Vec<MediaVariant>,
+    formats: Vec<StreamFormat>,
     media_key: Option<String>,
     headers: Vec<RequestHeader>,
     piece: bool,
@@ -105,6 +108,7 @@ impl Report {
             page_title,
             filename: None,
             variants: Vec::new(),
+            formats: Vec::new(),
             media_key: None,
             headers: Vec::new(),
             piece,
@@ -179,6 +183,12 @@ impl Report {
         report.variants = presentation.variants;
         report.media_key = presentation.media_key;
         report.size_bytes = report.variants.iter().filter_map(MediaVariant::size).max();
+        // Streamed formats are fetched in segments like a DASH presentation.
+        if !presentation.formats.is_empty() {
+            report.kind = ResourceKind::Dash;
+            report.formats = presentation.formats;
+            report.size_bytes = None;
+        }
 
         Ok(report.with_headers(headers))
     }
@@ -196,6 +206,7 @@ pub struct Candidate {
     page_title: Option<String>,
     filename: Option<String>,
     variants: Vec<MediaVariant>,
+    formats: Vec<StreamFormat>,
     media_key: Option<String>,
     headers: Vec<RequestHeader>,
     first_seen: SystemTime,
@@ -213,6 +224,8 @@ struct SavedRecord {
     page_title: Option<String>,
     filename: Option<String>,
     variants: Vec<SavedVariant>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    formats: Vec<StreamFormat>,
     media_key: Option<String>,
     first_seen: u64,
     last_seen: u64,
@@ -282,6 +295,12 @@ impl Candidate {
         self.media_key.as_deref()
     }
 
+    /// Formats the page's player streams over SABR.
+    #[must_use]
+    pub fn stream_formats(&self) -> &[StreamFormat] {
+        &self.formats
+    }
+
     #[must_use]
     pub fn request_headers(&self) -> &[RequestHeader] {
         &self.headers
@@ -328,6 +347,7 @@ impl Candidate {
             page_title: self.page_title.clone(),
             filename: self.filename.clone(),
             variants: self.variants.iter().map(MediaVariant::saved).collect(),
+            formats: self.formats.clone(),
             media_key: self.media_key.clone(),
             first_seen: unix_seconds(self.first_seen),
             last_seen: unix_seconds(self.last_seen),
@@ -358,10 +378,16 @@ impl Candidate {
                 && !key.chars().any(char::is_control)
         });
 
+        let formats = StreamFormat::restore(record.formats);
+
         Some(Self {
             id: saved.id,
             url: report.url,
-            kind: report.kind,
+            kind: if formats.is_empty() {
+                report.kind
+            } else {
+                ResourceKind::Dash
+            },
             content_type: report.content_type,
             size_bytes: report.size_bytes,
             page_url: report.page_url,
@@ -373,6 +399,7 @@ impl Candidate {
                 .take(MAX_VARIANTS)
                 .filter_map(MediaVariant::restore)
                 .collect(),
+            formats,
             media_key,
             headers: report.headers,
             first_seen: UNIX_EPOCH + Duration::from_secs(record.first_seen),
@@ -432,6 +459,9 @@ impl Catalog {
             if !report.variants.is_empty() {
                 existing.variants = report.variants;
             }
+            if !report.formats.is_empty() {
+                existing.formats = report.formats;
+            }
             if !report.headers.is_empty() {
                 existing.headers = report.headers;
             }
@@ -464,6 +494,7 @@ impl Catalog {
                 page_title: report.page_title,
                 filename: report.filename,
                 variants: report.variants,
+                formats: report.formats,
                 media_key: report.media_key,
                 headers: report.headers,
                 first_seen: now,
@@ -1249,6 +1280,43 @@ mod tests {
         assert_eq!(restored.media_key(), original.media_key());
         assert_eq!(restored.variants(), original.variants());
         assert_eq!(restored.request_headers(), original.request_headers());
+    }
+
+    #[test]
+    fn a_streamed_youtube_video_is_restored_with_its_formats() {
+        let page_url = Url::parse("https://www.youtube.com/shorts/mz4XhvHKaAE").expect("valid URL");
+        let source_url =
+            Url::parse("https://www.youtube.com/youtubei/v1/player").expect("valid URL");
+        let document = json!({
+            "videoDetails": {"videoId": "mz4XhvHKaAE"},
+            "streamingData": {
+                "serverAbrStreamingUrl": "https://rr1---sn-a.googlevideo.com/videoplayback",
+                "adaptiveFormats": [{
+                    "itag": 137,
+                    "mimeType": "video/mp4; codecs=\"avc1.640028\"",
+                    "lastModified": "1700000000000137"
+                }]
+            }
+        });
+        let presentation = extract(&page_url, &source_url, &document)
+            .expect("the video is extracted")
+            .remove(0);
+        let mut catalog = Catalog::new(DEFAULT_CAPACITY);
+        catalog.record(
+            Report::from_extracted(presentation, &page_url, None, &[])
+                .expect("the report is valid"),
+        );
+
+        let mut restarted = Catalog::new(DEFAULT_CAPACITY);
+        restarted.restore(saved(&catalog), SystemTime::now());
+
+        let restored = &restarted.candidates()[0];
+        assert_eq!(restored.kind(), ResourceKind::Dash);
+        assert_eq!(
+            restored.stream_formats(),
+            catalog.candidates()[0].stream_formats()
+        );
+        assert_eq!(restored.stream_formats()[0].itag(), 137);
     }
 
     #[test]

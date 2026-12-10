@@ -36,14 +36,15 @@ pub use candidate::{
     Candidate, CandidateId, Catalog, DEFAULT_CAPACITY, RETENTION, Recorded, Report, SavedCandidate,
 };
 pub use error::CaptureError;
-pub use extractor::{ExtractedPresentation, MediaVariant, extract};
+pub use extractor::{ExtractedPresentation, MediaVariant, StreamFormat, extract};
 pub use pairing::{
     PairingToken, endpoint_path, load_endpoint, load_or_create_token, load_token, save_endpoint,
     save_token, token_path,
 };
 pub use protocol::{
-    CaptureDownloadStatus, CapturedHeader, ClientMessage, MediaFormat, PROTOCOL_VERSION, Refusal,
-    ServerMessage, SiteHeaders, encode_server_message, parse_client_message,
+    CaptureDownloadStatus, CapturedHeader, ClientMessage, FEATURE_PLAYBACK_SESSION, MediaFormat,
+    PROTOCOL_VERSION, Refusal, ServerMessage, SiteHeaders, encode_server_message,
+    parse_client_message,
 };
 pub use server::{
     CaptureEvent, CaptureHandle, CaptureServer, CatalogView, DEFAULT_PATH, FormatsResponse,

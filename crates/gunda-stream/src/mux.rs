@@ -1561,7 +1561,7 @@ impl Writer {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::{Boxes, MuxError, find_box, mux_mp4_with_layout};
 
     /// The track identifier a fixture's fragments refer to.
@@ -1887,7 +1887,7 @@ mod tests {
     }
 
     /// A video track: two groups, the second reordered and re-based.
-    fn video_track() -> Vec<u8> {
+    pub(crate) fn video_track() -> Vec<u8> {
         let mut file = init(b"vide", 30_000);
 
         file.extend_from_slice(&fragment(&Fragment {
@@ -1904,7 +1904,7 @@ mod tests {
     }
 
     /// An audio track: one group of two samples.
-    fn audio_track() -> Vec<u8> {
+    pub(crate) fn audio_track() -> Vec<u8> {
         let mut file = init(b"soun", 44_100);
 
         file.extend_from_slice(&fragment(&Fragment {

@@ -7,6 +7,7 @@ mod executor;
 mod layout;
 mod presentation;
 mod resume;
+mod sabr;
 mod selection;
 mod ts;
 mod xml;
@@ -32,6 +33,10 @@ pub use presentation::{Presentation, PresentationTrack, TrackSize, inspect};
 pub use resume::{
     FINGERPRINT_LEN, InvalidStreamResumeState, PlanFingerprint, StreamResumeState,
     StreamResumeStore, TrackCheckpoint,
+};
+pub use sabr::{
+    SESSION_BODY_HEADER, SESSION_URL_HEADER, SabrFormat, is_session_url, sabr_selection,
+    selection_formats, session_formats, session_headers,
 };
 
 /// Maximum number of segments accepted from one manifest.

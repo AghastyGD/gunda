@@ -24,6 +24,7 @@ function install({
   let runtimeMessageListener = null;
   let headersListener = null;
   let sendHeadersListener = null;
+  let beforeRequestListener = null;
   let responseListener = null;
   let cancelFails = false;
   let removalFails = false;
@@ -165,6 +166,11 @@ function install({
       },
     },
     webRequest: {
+      onBeforeRequest: {
+        addListener(listener) {
+          beforeRequestListener = listener;
+        },
+      },
       onSendHeaders: {
         addListener(listener) {
           sendHeadersListener = listener;
@@ -200,6 +206,7 @@ function install({
     console,
     URL,
     TextEncoder,
+    btoa,
     setTimeout,
     clearTimeout,
     WebSocket: MockWebSocket,
@@ -233,6 +240,10 @@ function install({
     triggerDownload(item) {
       assert.ok(downloadListener, 'the browser download listener is registered');
       downloadListener(item);
+    },
+    triggerPlayerRequest(details) {
+      assert.ok(beforeRequestListener, 'the request body listener is registered');
+      beforeRequestListener(details);
     },
     triggerRequest(details) {
       assert.ok(sendHeadersListener, 'the request header listener is registered');
@@ -825,6 +836,72 @@ test('turning the browser session off sends no headers', async () => {
     .find((entry) => entry.kind === 'candidate');
   assert.ok(candidate);
   assert.equal(candidate.headers, undefined);
+});
+
+const PLAYBACK_FEATURES = [...SESSION_FEATURES, 'playback_session'];
+
+function playerRequest(overrides = {}) {
+  return {
+    tabId: 4,
+    method: 'POST',
+    url: 'https://rr1---sn-a.googlevideo.com/videoplayback?id=o-abc&sabr=1&rn=3',
+    requestBody: { raw: [{ bytes: new Uint8Array([1, 2, 3]).buffer }] },
+    ...overrides,
+  };
+}
+
+function playbackSessions(socket) {
+  return socket.sent
+    .map((entry) => JSON.parse(entry))
+    .filter((entry) => entry.kind === 'playback_session');
+}
+
+test('a player request reaches the daemon once per interval and is never stored', async () => {
+  const harness = await connected({ features: PLAYBACK_FEATURES });
+
+  harness.triggerPlayerRequest(playerRequest());
+  harness.triggerPlayerRequest(playerRequest());
+  harness.triggerPlayerRequest(
+    playerRequest({ url: 'https://rr1---sn-a.googlevideo.com/videoplayback?id=o-next&sabr=1' }),
+  );
+  await settle();
+
+  const sent = playbackSessions(harness.socket);
+  assert.equal(sent.length, 2);
+  assert.equal(sent[0].body, 'AQID');
+  assert.match(sent[0].url, /id=o-abc/);
+  assert.doesNotMatch(JSON.stringify(harness.session), /AQID/);
+  assert.doesNotMatch(JSON.stringify(harness.local), /AQID/);
+});
+
+test('a player request is not sent without the capability or the browser session', async () => {
+  const older = await connected({ features: SESSION_FEATURES });
+  older.triggerPlayerRequest(playerRequest());
+  const off = await connected({
+    features: PLAYBACK_FEATURES,
+    settings: { use_browser_session: false },
+  });
+  off.triggerPlayerRequest(playerRequest());
+  await settle();
+
+  assert.deepEqual(playbackSessions(older.socket), []);
+  assert.deepEqual(playbackSessions(off.socket), []);
+});
+
+test('only SABR posts to the video host are sent', async () => {
+  const { socket, triggerPlayerRequest } = await connected({ features: PLAYBACK_FEATURES });
+
+  triggerPlayerRequest(playerRequest({ method: 'GET' }));
+  triggerPlayerRequest(
+    playerRequest({ url: 'https://rr1---sn-a.googlevideo.com/videoplayback?id=o-abc' }),
+  );
+  triggerPlayerRequest(
+    playerRequest({ url: 'https://googlevideo.com.example/videoplayback?sabr=1' }),
+  );
+  triggerPlayerRequest(playerRequest({ requestBody: {} }));
+  await settle();
+
+  assert.deepEqual(playbackSessions(socket), []);
 });
 
 test('a browser download sends the session it was started with', async () => {

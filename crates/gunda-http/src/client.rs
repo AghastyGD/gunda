@@ -148,6 +148,31 @@ impl HttpClient {
         Ok(HttpBody::new(response, metadata))
     }
 
+    /// Sends a POST and opens its response body. A redirect is an unexpected status.
+    pub async fn post(
+        &self,
+        request: &RequestContext,
+        content_type: &'static str,
+        body: Vec<u8>,
+    ) -> Result<HttpBody, HttpError> {
+        validate_url(request)?;
+        let mut headers = request_headers(request)?;
+        headers.insert(CONTENT_TYPE, HeaderValue::from_static(content_type));
+
+        let response = self
+            .client
+            .post(request.url().clone())
+            .headers(headers)
+            .body(body)
+            .send()
+            .await
+            .map_err(map_request_error)?;
+
+        let metadata = inspect_response(&response)?;
+
+        Ok(HttpBody::new(response, metadata))
+    }
+
     /// Opens the remanining bytes of a representation using a strong validator.
     pub async fn open_range(
         &self,

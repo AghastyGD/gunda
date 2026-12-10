@@ -605,7 +605,7 @@ impl Extension {
 
         assert_eq!(
             self.receive().await,
-            r#"{"kind":"ready","version":3,"features":["browser_download","browser_session"]}"#
+            r#"{"kind":"ready","version":3,"features":["browser_download","browser_session","playback_session"]}"#
         );
     }
 

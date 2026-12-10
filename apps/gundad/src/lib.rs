@@ -3,7 +3,7 @@
 mod credentials;
 
 use std::cmp::Reverse;
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::fmt;
 use std::io;
@@ -15,7 +15,7 @@ use std::time::{Duration, SystemTime};
 use gunda_capture::{
     Candidate, CandidateId, CaptureDownloadStatus, CaptureEvent, CaptureHandle, CaptureServer,
     CapturedHeader, FormatsResponse, MediaFormat, MediaVariant, PairingToken, Refusal,
-    SavedCandidate, endpoint_path, load_or_create_token, save_endpoint, token_path,
+    SavedCandidate, StreamFormat, endpoint_path, load_or_create_token, save_endpoint, token_path,
 };
 use gunda_core::application::{
     DownloadCancellation, DownloadExecutor, DownloadManager, DownloadManagerError, ExecutionInput,
@@ -34,8 +34,9 @@ use gunda_ipc::{
 };
 use gunda_storage::{RuntimeLease, SqliteCaptureStore, SqliteDownloadRepository, StoredCapture};
 use gunda_stream::{
-    FragmentedTracks, LAYOUT_BYTES, PresentationTrack, StreamExecutor, TrackKind, TrackSize,
-    fragmented_tracks,
+    FragmentedTracks, LAYOUT_BYTES, PresentationTrack, SabrFormat, StreamExecutor, TrackKind,
+    TrackSize, fragmented_tracks, sabr_selection, selection_formats, session_formats,
+    session_headers,
 };
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{mpsc, oneshot, watch};
@@ -55,6 +56,9 @@ const LAYOUT_DEADLINE: Duration = Duration::from_secs(8);
 // Picture and sound of one playback are requested close together.
 const PAIR_WINDOW: Duration = Duration::from_secs(60);
 const MIN_DURATION_TOLERANCE_MS: u64 = 1000;
+
+// Players send a request every few seconds; only the newest per video matter.
+const MAX_PLAYBACK_SESSIONS: usize = 16;
 
 /// Failure while starting or running the daemon.
 #[derive(Debug)]
@@ -101,6 +105,19 @@ struct TrackPair {
     video: Candidate,
     audio: Candidate,
     size: Option<(u32, u32)>,
+}
+
+/// A SABR request a player sent, kept as the credentials a download needs.
+struct PlaybackSession {
+    headers: Vec<RequestHeader>,
+    formats: Vec<(i32, u64)>,
+}
+
+/// One quality of a video streamed over SABR: a picture format with the main sound.
+struct SabrChoice {
+    label: String,
+    size: Option<u64>,
+    selection: ExecutionSelection,
 }
 
 /// Adds the download's vault credentials to each attempt.
@@ -224,6 +241,7 @@ struct Daemon {
     last_download_directory: Option<PathBuf>,
     inspection_sequence: u64,
     notice: Option<String>,
+    playback_sessions: VecDeque<PlaybackSession>,
 }
 
 impl Daemon {
@@ -456,6 +474,26 @@ impl Daemon {
         let sequence = self.inspection_sequence;
         self.capture_tracks = None;
 
+        if !captured.formats.is_empty() {
+            self.capture_tracks = Some(CaptureTracks {
+                id,
+                tracks: sabr_choices(&captured.formats)
+                    .into_iter()
+                    .map(|choice| CaptureTrackView {
+                        details: sabr_details(choice.size),
+                        label: choice.label,
+                        group: None,
+                        size_bytes: choice.size,
+                        url: captured.url.as_str().to_owned(),
+                        filename: None,
+                        selection: Some(choice.selection.as_str().to_owned()),
+                    })
+                    .collect(),
+                problem: None,
+            });
+            return Ok(());
+        }
+
         if !captured.variants.is_empty() {
             self.capture_tracks = Some(CaptureTracks {
                 id,
@@ -537,6 +575,14 @@ impl Daemon {
             }
             None => (captured.url.clone(), None, None),
         };
+        let streamed = !captured.formats.is_empty();
+        let selection = match selection {
+            None if streamed => sabr_choices(&captured.formats)
+                .into_iter()
+                .next()
+                .map(|choice| choice.selection),
+            selection => selection,
+        };
         let extension = capture_extension(&captured, track_filename.as_deref());
         let filename = track_filename.clone().or_else(|| {
             preferred_capture_filename(
@@ -546,7 +592,17 @@ impl Daemon {
             )
         });
         // Sensitive headers go to the vault, never into the job record.
-        let (credentials, public) = if url.origin() == captured.url.origin() {
+        let (credentials, public) = if streamed {
+            let session = self
+                .session_for(&captured.formats)
+                .ok_or_else(|| "Play the video in your browser, then try again.".to_string())?;
+            let public = captured
+                .headers
+                .into_iter()
+                .filter(|header| !header.is_sensitive())
+                .collect();
+            (session, public)
+        } else if url.origin() == captured.url.origin() {
             captured
                 .headers
                 .into_iter()
@@ -801,8 +857,53 @@ impl Daemon {
             page_title: candidate.page_title().map(str::to_owned),
             filename: candidate.filename().map(str::to_owned),
             variants: candidate.variants().to_vec(),
+            formats: candidate.stream_formats().to_vec(),
             headers: candidate.request_headers().to_vec(),
         })
+    }
+
+    /// The newest player session for a video with these formats.
+    fn session_for(&self, formats: &[StreamFormat]) -> Option<Vec<RequestHeader>> {
+        self.playback_sessions
+            .iter()
+            .find(|session| {
+                formats.iter().any(|format| {
+                    session
+                        .formats
+                        .contains(&(format.itag(), format.last_modified()))
+                })
+            })
+            .map(|session| session.headers.clone())
+    }
+
+    async fn note_playback_session(&mut self, url: &Url, body: &[u8]) {
+        let Some(headers) = session_headers(url, body) else {
+            return;
+        };
+        let formats = session_formats(body);
+        if formats.is_empty() {
+            return;
+        }
+
+        // A download stopped by an ended session continues with the new one.
+        for job in self.manager.jobs() {
+            if self.active_jobs.contains_key(&job.id()) || job.state().is_terminal() {
+                continue;
+            }
+            let Some((video, audio)) = job.request().selection().and_then(selection_formats) else {
+                continue;
+            };
+            if [video, audio]
+                .iter()
+                .any(|format| formats.contains(&(format.itag, format.last_modified)))
+            {
+                self.credentials.keep(job.id(), headers.clone()).await;
+            }
+        }
+
+        self.playback_sessions
+            .push_front(PlaybackSession { headers, formats });
+        self.playback_sessions.truncate(MAX_PLAYBACK_SESSIONS);
     }
 
     fn engine_of(&self, id: DownloadId) -> JobEngine {
@@ -1077,6 +1178,7 @@ pub async fn run_with(directory: PathBuf, keyring: CredentialKeyring) -> Result<
         last_download_directory: None,
         inspection_sequence: 0,
         notice: None,
+        playback_sessions: VecDeque::new(),
     };
     daemon.store_captures().await;
     publish_snapshot(&daemon, &snapshot_tx).await?;
@@ -1243,8 +1345,13 @@ impl Daemon {
                             .as_ref()
                             .and_then(|choice| Url::parse(&choice.url).ok())
                             .unwrap_or_else(|| candidate.url().clone());
+                        let selected = choice
+                            .as_ref()
+                            .and_then(|choice| choice.selection.as_deref());
                         let already_active = self.manager.jobs().into_iter().find_map(|job| {
                             (job.request().url() == &selected_url
+                                && job.request().selection().map(ExecutionSelection::as_str)
+                                    == selected
                                 && matches!(
                                     job.state(),
                                     DownloadState::Queued | DownloadState::Downloading
@@ -1273,6 +1380,9 @@ impl Daemon {
                     }
                 };
                 let _ = reply.send(result);
+            }
+            Ok(CaptureEvent::PlaybackSession { url, body }) => {
+                self.note_playback_session(&url, &body).await;
             }
             Ok(CaptureEvent::StatusRequested { id, reply }) => {
                 let status = i64::try_from(id)
@@ -1313,7 +1423,17 @@ impl Daemon {
         candidate: &Candidate,
     ) -> Result<FormatsResponse, Refusal> {
         let pairs = self.pairs(candidate).await;
-        let formats = if !pairs.is_empty() {
+        let formats = if !candidate.stream_formats().is_empty() {
+            sabr_choices(candidate.stream_formats())
+                .into_iter()
+                .map(|choice| MediaFormat {
+                    details: sabr_details(choice.size),
+                    label: choice.label,
+                    group: None,
+                    format: format!("selection:{}", choice.selection.as_str()),
+                })
+                .collect()
+        } else if !pairs.is_empty() {
             pairs
                 .iter()
                 .map(|pair| MediaFormat {
@@ -1667,6 +1787,7 @@ struct Captured {
     page_title: Option<String>,
     filename: Option<String>,
     variants: Vec<MediaVariant>,
+    formats: Vec<StreamFormat>,
     headers: Vec<RequestHeader>,
 }
 
@@ -1770,6 +1891,9 @@ fn content_type_extension(content_type: &str) -> Option<&'static str> {
 }
 
 fn capture_engine(candidate: &Candidate) -> Result<JobEngine, String> {
+    if !candidate.stream_formats().is_empty() {
+        return Ok(JobEngine::Stream);
+    }
     match candidate.kind() {
         ResourceKind::File => Ok(JobEngine::Http),
         ResourceKind::Hls | ResourceKind::Dash => {
@@ -1780,6 +1904,81 @@ fn capture_engine(candidate: &Candidate) -> Result<JobEngine, String> {
             }
         }
         ResourceKind::Unknown => Err("This capture is not something Gunda can download.".into()),
+    }
+}
+
+/// The qualities a SABR video can be saved in, best first.
+///
+/// Each MP4 picture height is offered once, in AVC when it exists since more
+/// players read it than AV1, with the original sound at its best bitrate.
+fn sabr_choices(formats: &[StreamFormat]) -> Vec<SabrChoice> {
+    let codec = |format: &StreamFormat, prefix: &str| {
+        format
+            .codecs()
+            .is_some_and(|codecs| codecs.starts_with(prefix))
+    };
+    let Some(audio) = formats
+        .iter()
+        .filter(|format| !format.is_video() && codec(format, "mp4a"))
+        .max_by_key(|format| {
+            (
+                format.is_main_audio(),
+                format.xtags().is_none(),
+                format.bitrate(),
+            )
+        })
+    else {
+        return Vec::new();
+    };
+    let short_side = |format: &StreamFormat| {
+        format
+            .resolution()
+            .map_or(0, |(width, height)| width.min(height))
+    };
+    let mut videos: Vec<&StreamFormat> = formats
+        .iter()
+        .filter(|format| format.is_video() && (codec(format, "avc1") || codec(format, "av01")))
+        .collect();
+    videos.sort_by_key(|format| {
+        (
+            Reverse(short_side(format)),
+            !codec(format, "avc1"),
+            Reverse(format.bitrate()),
+        )
+    });
+    videos.dedup_by_key(|format| short_side(format));
+
+    videos
+        .into_iter()
+        .filter_map(|video| {
+            let selection = sabr_selection(&sabr_format(video), &sabr_format(audio))?;
+            Some(SabrChoice {
+                label: video
+                    .label()
+                    .map_or_else(|| format!("{}p", short_side(video)), str::to_owned),
+                size: video
+                    .size()
+                    .zip(audio.size())
+                    .and_then(|(video, audio)| video.checked_add(audio)),
+                selection,
+            })
+        })
+        .collect()
+}
+
+fn sabr_format(format: &StreamFormat) -> SabrFormat {
+    SabrFormat {
+        itag: format.itag(),
+        last_modified: format.last_modified(),
+        xtags: format.xtags().map(str::to_owned),
+        length: format.size(),
+    }
+}
+
+fn sabr_details(size: Option<u64>) -> String {
+    match size {
+        Some(bytes) => format!("Video and audio · {}", format_size(bytes)),
+        None => String::from("Video and audio"),
     }
 }
 
@@ -2162,9 +2361,15 @@ fn validate_url(value: &str) -> Result<Url, String> {
     Ok(url)
 }
 
-// Two files muxed into one are only ever planned by the stream engine.
+// Two files muxed into one, and SABR sessions, only run in the stream engine.
 fn job_engine(job: &DownloadJob) -> JobEngine {
-    if job.request().companion().is_some() {
+    if job.request().companion().is_some()
+        || job
+            .request()
+            .selection()
+            .and_then(selection_formats)
+            .is_some()
+    {
         return JobEngine::Stream;
     }
     engine_for(
@@ -2245,10 +2450,83 @@ mod tests {
     use tokio::sync::mpsc;
     use url::Url;
 
+    use gunda_capture::StreamFormat;
+    use gunda_stream::selection_formats;
+
     use super::{
         WindowHosts, content_type_extension, declared_size, filename_extension,
-        preferred_capture_filename,
+        preferred_capture_filename, sabr_choices,
     };
+
+    /// A Short streamed over SABR, in two codecs at 1080p and with a second mix of its sound.
+    fn streamed_formats() -> Vec<StreamFormat> {
+        let video = |itag: u32, codecs: &str, short: u32, size: u64| {
+            json!({
+                "itag": itag,
+                "mimeType": format!("video/mp4; codecs=\"{codecs}\""),
+                "width": short,
+                "height": short * 16 / 9,
+                "lastModified": format!("17000000000{itag:05}"),
+                "contentLength": size.to_string(),
+                "qualityLabel": format!("{short}p"),
+            })
+        };
+        let document = json!({
+            "videoDetails": { "videoId": "mz4XhvHKaAE" },
+            "streamingData": {
+                "serverAbrStreamingUrl": "https://rr1---sn-a.googlevideo.com/videoplayback",
+                "adaptiveFormats": [
+                    video(399, "av01.0.08M.08", 1080, 1_500),
+                    video(137, "avc1.640028", 1080, 2_000),
+                    video(136, "avc1.4d401f", 720, 1_000),
+                    {
+                        "itag": 140,
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "lastModified": "1700000000000140",
+                        "xtags": "CggKA2RyYxIBMQ",
+                        "isDrc": true,
+                        "bitrate": 140_000,
+                        "contentLength": "310"
+                    },
+                    {
+                        "itag": 140,
+                        "mimeType": "audio/mp4; codecs=\"mp4a.40.2\"",
+                        "lastModified": "1700000000000140",
+                        "bitrate": 130_000,
+                        "contentLength": "300"
+                    }
+                ]
+            }
+        });
+        let page = Url::parse("https://www.youtube.com/shorts/mz4XhvHKaAE").unwrap();
+        extract(&page, &page, &document)
+            .unwrap()
+            .remove(0)
+            .formats()
+            .to_vec()
+    }
+
+    #[test]
+    fn a_streamed_video_offers_each_height_once_with_its_original_sound() {
+        let choices = sabr_choices(&streamed_formats());
+
+        let labels: Vec<_> = choices.iter().map(|choice| choice.label.as_str()).collect();
+        assert_eq!(labels, ["1080p", "720p"]);
+        let (video, audio) = selection_formats(&choices[0].selection).unwrap();
+        assert_eq!(video.itag, 137);
+        assert_eq!((audio.itag, audio.xtags), (140, None));
+        assert_eq!(choices[0].size, Some(2_300));
+    }
+
+    #[test]
+    fn a_streamed_video_without_mp4_sound_offers_nothing() {
+        let formats: Vec<_> = streamed_formats()
+            .into_iter()
+            .filter(StreamFormat::is_video)
+            .collect();
+
+        assert!(sabr_choices(&formats).is_empty());
+    }
 
     /// YouTube lists one resolution in several codecs, each with its own size.
     fn youtube_formats() -> Vec<MediaVariant> {

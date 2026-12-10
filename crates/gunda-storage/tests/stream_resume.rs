@@ -45,7 +45,10 @@ async fn stream_checkpoints_survive_reopen_and_only_advance() {
 
     let advanced = StreamResumeState::new(
         fingerprint,
-        vec![TrackCheckpoint::new(3, 30), TrackCheckpoint::new(1, 8)],
+        vec![
+            TrackCheckpoint::new(3, 30).with_position_ms(15_000),
+            TrackCheckpoint::new(1, 8),
+        ],
     )
     .unwrap();
     store
@@ -75,6 +78,21 @@ async fn stream_checkpoints_survive_reopen_and_only_advance() {
         .save_checkpoint(job.id(), &backwards)
         .await
         .expect_err("a checkpoint must not move backwards");
+
+    assert_eq!(error.kind(), RepositoryErrorKind::ConstraintViolation);
+
+    let earlier = StreamResumeState::new(
+        fingerprint,
+        vec![
+            TrackCheckpoint::new(3, 30).with_position_ms(10_000),
+            TrackCheckpoint::new(1, 8),
+        ],
+    )
+    .unwrap();
+    let error = store
+        .save_checkpoint(job.id(), &earlier)
+        .await
+        .expect_err("a media position must not move backwards");
 
     assert_eq!(error.kind(), RepositoryErrorKind::ConstraintViolation);
 
