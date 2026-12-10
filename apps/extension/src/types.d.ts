@@ -104,6 +104,7 @@ type ServerMessage =
       filename: string | null;
     }
   | { kind: 'formats_unavailable'; reason: string }
+  | { kind: 'playback_session_noted' }
   | { kind: 'refused'; reason: string }
   | { kind: 'malformed'; reason: string };
 

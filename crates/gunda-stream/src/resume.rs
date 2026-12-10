@@ -4,7 +4,7 @@ use std::future::Future;
 use std::pin::Pin;
 
 use gunda_core::application::RepositoryError;
-use gunda_core::download::DownloadId;
+use gunda_core::download::{DownloadId, ExecutionSelection};
 use url::Url;
 
 use crate::plan::{StreamKind, TrackPlan};
@@ -56,6 +56,17 @@ impl PlanFingerprint {
         Self(hash.finish())
     }
 
+    /// Hashes a selection that names its media without a manifest.
+    #[must_use]
+    pub(crate) fn of_selection(engine: &[u8], selection: &ExecutionSelection) -> Self {
+        let mut hash = Fnv128::new();
+        hash.write(engine);
+        hash.write(b"\0");
+        hash.write(selection.as_str().as_bytes());
+
+        Self(hash.finish())
+    }
+
     #[must_use]
     pub const fn as_bytes(&self) -> &[u8; FINGERPRINT_LEN] {
         &self.0
@@ -73,6 +84,7 @@ impl PlanFingerprint {
 pub struct TrackCheckpoint {
     next_resource: usize,
     durable_bytes: u64,
+    position_ms: u64,
 }
 
 impl TrackCheckpoint {
@@ -81,7 +93,15 @@ impl TrackCheckpoint {
         Self {
             next_resource,
             durable_bytes,
+            position_ms: 0,
         }
+    }
+
+    /// Media time the stored bytes reach, for engines that resume by time.
+    #[must_use]
+    pub const fn with_position_ms(mut self, position_ms: u64) -> Self {
+        self.position_ms = position_ms;
+        self
     }
 
     #[must_use]
@@ -97,6 +117,11 @@ impl TrackCheckpoint {
     #[must_use]
     pub const fn durable_bytes(&self) -> u64 {
         self.durable_bytes
+    }
+
+    #[must_use]
+    pub const fn position_ms(&self) -> u64 {
+        self.position_ms
     }
 }
 
@@ -140,6 +165,7 @@ impl StreamResumeState {
 
         if checkpoint.next_resource() < current.next_resource()
             || checkpoint.durable_bytes() < current.durable_bytes()
+            || checkpoint.position_ms() < current.position_ms()
         {
             return Err(InvalidStreamResumeState);
         }

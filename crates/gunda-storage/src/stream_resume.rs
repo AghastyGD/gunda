@@ -118,7 +118,7 @@ impl StreamResumeStore for SqliteStreamResumeStore {
 
         let rows = sqlx::query(
             r#"
-            SELECT track, next_resource, durable_bytes
+            SELECT track, next_resource, durable_bytes, position_ms
             FROM stream_resume_tracks
             WHERE download_id = $1
             ORDER BY track
@@ -195,22 +195,26 @@ impl StreamResumeStore for SqliteStreamResumeStore {
                 )
             })?;
             let durable_bytes = encode_count(checkpoint.durable_bytes())?;
+            let position_ms = encode_count(checkpoint.position_ms())?;
 
             let updated = sqlx::query(
                 r#"
                 UPDATE stream_resume_tracks
                 SET next_resource = $1,
-                    durable_bytes = $2
+                    durable_bytes = $2,
+                    position_ms = $5
                 WHERE download_id = $3
                     AND track = $4
                     AND next_resource <= $1
                     AND durable_bytes <= $2
+                    AND position_ms <= $5
                 "#,
             )
             .bind(next_resource)
             .bind(durable_bytes)
             .bind(id.value())
             .bind(i64::try_from(track).map_err(|_| invalid_data("invalid stream track"))?)
+            .bind(position_ms)
             .execute(&mut *transaction)
             .await
             .map_err(|_| internal_error("could not save stream track checkpoint"))?;
@@ -266,7 +270,13 @@ fn decode_track(
     let durable_bytes = u64::try_from(durable_bytes)
         .map_err(|_| invalid_data("stored stream byte count is negative"))?;
 
-    Ok(TrackCheckpoint::new(next_resource, durable_bytes))
+    let position_ms: i64 = row
+        .try_get("position_ms")
+        .map_err(|_| invalid_data("stored stream media position has invalid column data"))?;
+    let position_ms = u64::try_from(position_ms)
+        .map_err(|_| invalid_data("stored stream media position is negative"))?;
+
+    Ok(TrackCheckpoint::new(next_resource, durable_bytes).with_position_ms(position_ms))
 }
 
 fn encode_count(value: u64) -> Result<i64, RepositoryError> {

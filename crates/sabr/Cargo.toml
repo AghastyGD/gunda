@@ -3,6 +3,7 @@ name = "sabr"
 version = "0.1.0"
 authors.workspace = true
 edition.workspace = true
+rust-version = "1.88"
 license = "MIT"
 repository.workspace = true
 description = "Sans-IO client for YouTube's SABR streaming protocol and its UMP framing"
@@ -15,5 +16,5 @@ prost = { version = "0.14", default-features = false, features = ["std", "derive
 
 [dev-dependencies]
 reqwest.workspace = true
-tokio = { workspace = true, features = ["fs"] }
+tokio = { workspace = true, features = ["fs", "io-util", "time"] }
 url.workspace = true

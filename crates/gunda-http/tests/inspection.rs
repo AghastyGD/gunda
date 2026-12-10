@@ -537,3 +537,61 @@ async fn redirects_reject_unsupported_schemes_and_embedded_credentials() {
         server.await.unwrap();
     }
 }
+
+#[tokio::test]
+async fn a_post_sends_its_body_type_and_reads_the_response() {
+    let (url, server) = serve_once(
+        "HTTP/1.1 200 OK\r\n\
+         Content-Length: 3\r\n\
+         Content-Type: application/vnd.yt-ump\r\n\
+         Connection: close\r\n\
+         \r\n\
+         ump",
+    )
+    .await;
+
+    let client = HttpClient::new().expect("client must build");
+    let mut body = client
+        .post(
+            &RequestContext::new(url, Vec::new()),
+            "application/x-protobuf",
+            b"request".to_vec(),
+        )
+        .await
+        .expect("the post must succeed");
+    let mut received_body = Vec::new();
+    while let Some(chunk) = body.next_chunk().await.expect("the body must be readable") {
+        received_body.extend_from_slice(&chunk);
+    }
+
+    assert_eq!(received_body, b"ump");
+    let received = server.await.expect("server task must succeed");
+    let received = received.to_ascii_lowercase();
+    assert!(received.starts_with("post /file.bin http/1.1\r\n"));
+    assert!(received.contains("content-type: application/x-protobuf\r\n"));
+    assert!(received.contains("content-length: 7\r\n"));
+}
+
+#[tokio::test]
+async fn a_redirected_post_is_not_followed() {
+    let (url, server) = serve_once(
+        "HTTP/1.1 307 Temporary Redirect\r\n\
+         Location: http://127.0.0.1:1/elsewhere\r\n\
+         Content-Length: 0\r\n\
+         Connection: close\r\n\
+         \r\n",
+    )
+    .await;
+
+    let client = HttpClient::new().expect("client must build");
+    let result = client
+        .post(
+            &RequestContext::new(url, Vec::new()),
+            "application/x-protobuf",
+            b"request".to_vec(),
+        )
+        .await;
+
+    assert!(matches!(result, Err(HttpError::UnexpectedStatus(307))));
+    server.await.expect("server task must succeed");
+}

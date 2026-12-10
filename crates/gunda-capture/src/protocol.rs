@@ -15,6 +15,9 @@ pub const FEATURE_BROWSER_DOWNLOAD: &str = "browser_download";
 
 pub const FEATURE_BROWSER_SESSION: &str = "browser_session";
 
+/// Capability name for receiving a player's SABR requests.
+pub const FEATURE_PLAYBACK_SESSION: &str = "playback_session";
+
 pub use crate::websocket::MAX_MESSAGE_BYTES;
 
 /// One downloadable format shown by the browser player control.
@@ -217,6 +220,14 @@ pub enum ClientMessage {
         /// Daemon download identifier.
         id: u64,
     },
+
+    /// A SABR request a page's player sent. It carries the player's
+    /// attestation, so it is handled like a credential.
+    PlaybackSession {
+        url: String,
+        /// The request body, in standard base64.
+        body: String,
+    },
 }
 
 /// A message to the extension.
@@ -262,6 +273,8 @@ pub enum ServerMessage {
         /// Why the report was refused.
         reason: Refusal,
     },
+    /// A player's SABR request was handed to the daemon.
+    PlaybackSessionNoted,
     /// The message could not be read at all.
     Malformed {
         /// A description of the problem, always one of this crate's strings.

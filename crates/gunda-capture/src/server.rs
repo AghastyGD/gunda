@@ -6,6 +6,8 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
+use base64::Engine as _;
+use base64::engine::general_purpose::STANDARD;
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::{Mutex, mpsc, oneshot, watch};
 use tokio::task::JoinHandle;
@@ -23,8 +25,8 @@ use crate::extractor;
 use crate::pairing::PairingToken;
 use crate::protocol::{
     CaptureDownloadStatus, ClientMessage, FEATURE_BROWSER_DOWNLOAD, FEATURE_BROWSER_SESSION,
-    MediaFormat, PROTOCOL_VERSION, Refusal, ServerMessage, SiteHeaders, encode_server_message,
-    parse_client_message,
+    FEATURE_PLAYBACK_SESSION, MediaFormat, PROTOCOL_VERSION, Refusal, ServerMessage, SiteHeaders,
+    encode_server_message, parse_client_message,
 };
 use crate::websocket::WebSocket;
 
@@ -42,6 +44,8 @@ const SUBMISSION_CAPACITY: usize = 64;
 const COMMAND_CAPACITY: usize = 16;
 
 const EXPIRY_INTERVAL: Duration = Duration::from_secs(10 * 60);
+
+const MAX_PLAYBACK_SESSION_BYTES: usize = 64 * 1024;
 
 /// The origin schemes a browser extension uses.
 const EXTENSION_SCHEMES: [&str; 3] = [
@@ -126,6 +130,8 @@ pub enum CaptureEvent {
         id: u64,
         reply: oneshot::Sender<Result<CaptureDownloadStatus, Refusal>>,
     },
+    /// A page's player sent a SABR request. The body is a credential.
+    PlaybackSession { url: Url, body: Vec<u8> },
 }
 
 enum CaptureRequest {
@@ -144,6 +150,10 @@ enum CaptureRequest {
     Status {
         id: u64,
         reply: oneshot::Sender<Result<CaptureDownloadStatus, Refusal>>,
+    },
+    Session {
+        url: Url,
+        body: Vec<u8>,
     },
 }
 
@@ -314,6 +324,10 @@ impl CaptureServer {
                     self.publish();
                 }
                 Some(request) = self.capture_requests.recv() => {
+                    if let CaptureRequest::Session { url, body } = request {
+                        let _ = self.events.send(CaptureEvent::PlaybackSession { url, body });
+                        continue;
+                    }
                     if let CaptureRequest::Status { id, reply } = request {
                         if let Err(event) = self.events.send(CaptureEvent::StatusRequested {
                             id,
@@ -327,7 +341,9 @@ impl CaptureServer {
                     let page_url = match &request {
                         CaptureRequest::Formats { page_url, .. }
                         | CaptureRequest::Download { page_url, .. } => page_url,
-                        CaptureRequest::Status { .. } => unreachable!("status returned above"),
+                        CaptureRequest::Status { .. } | CaptureRequest::Session { .. } => {
+                            unreachable!("status and sessions returned above")
+                        }
                     };
                     let candidate = match &request {
                         // A start window names the capture it listed formats
@@ -339,7 +355,8 @@ impl CaptureServer {
                         } => self.catalog.get(*id).cloned(),
                         CaptureRequest::Formats { .. }
                         | CaptureRequest::Download { .. }
-                        | CaptureRequest::Status { .. } => {
+                        | CaptureRequest::Status { .. }
+                        | CaptureRequest::Session { .. } => {
                             page_candidate(self.catalog.candidates(), page_url).cloned()
                         }
                     };
@@ -384,8 +401,8 @@ impl CaptureServer {
                         (None, CaptureRequest::Download { reply, .. }) => {
                             let _ = reply.send(Err(Refusal::NoCapture));
                         }
-                        (_, CaptureRequest::Status { .. }) => {
-                            unreachable!("status requests return before candidate lookup")
+                        (_, CaptureRequest::Status { .. } | CaptureRequest::Session { .. }) => {
+                            unreachable!("status and sessions return before candidate lookup")
                         }
                     }
                 }
@@ -570,7 +587,8 @@ async fn converse(
         | ClientMessage::Source { .. }
         | ClientMessage::DownloadPage { .. }
         | ClientMessage::ListFormats { .. }
-        | ClientMessage::DownloadStatus { .. } => {
+        | ClientMessage::DownloadStatus { .. }
+        | ClientMessage::PlaybackSession { .. } => {
             respond(
                 &mut socket,
                 ServerMessage::Malformed {
@@ -591,6 +609,7 @@ async fn converse(
             features: vec![
                 String::from(FEATURE_BROWSER_DOWNLOAD),
                 String::from(FEATURE_BROWSER_SESSION),
+                String::from(FEATURE_PLAYBACK_SESSION),
             ],
         },
     )
@@ -759,6 +778,22 @@ async fn converse(
                 match request_status(download_commands, id).await? {
                     Ok(status) => ServerMessage::DownloadStatus { status },
                     Err(reason) => ServerMessage::DownloadStatusUnavailable { reason },
+                }
+            }
+            Ok(ClientMessage::PlaybackSession { url, body }) => {
+                match playback_session(&url, &body) {
+                    Some((url, body)) => {
+                        download_commands
+                            .send(CaptureRequest::Session { url, body })
+                            .await
+                            .map_err(|_| {
+                                CaptureError::Protocol("the capture listener is unavailable")
+                            })?;
+                        ServerMessage::PlaybackSessionNoted
+                    }
+                    None => ServerMessage::Refused {
+                        reason: Refusal::UnsupportedUrl,
+                    },
                 }
             }
             Ok(ClientMessage::Hello { .. }) => ServerMessage::Malformed {
@@ -951,6 +986,15 @@ async fn request_status(
     acknowledged
         .await
         .map_err(|_| CaptureError::Protocol("the capture listener is unavailable"))
+}
+
+fn playback_session(url: &str, body: &str) -> Option<(Url, Vec<u8>)> {
+    let url = Url::parse(url).ok().filter(|url| url.scheme() == "https")?;
+    if body.len() > MAX_PLAYBACK_SESSION_BYTES.div_ceil(3) * 4 {
+        return None;
+    }
+    let body = STANDARD.decode(body).ok()?;
+    (!body.is_empty() && body.len() <= MAX_PLAYBACK_SESSION_BYTES).then_some((url, body))
 }
 
 fn source_reports(
@@ -1336,7 +1380,7 @@ mod tests {
         assert_eq!(
             within(client.receive()).await.as_deref(),
             Some(
-                r#"{"kind":"ready","version":3,"features":["browser_download","browser_session"]}"#
+                r#"{"kind":"ready","version":3,"features":["browser_download","browser_session","playback_session"]}"#
             )
         );
 
@@ -1736,6 +1780,43 @@ mod tests {
                 r#"{"kind":"download_status","status":{"id":42,"name":"movie.mp4","state":"downloading","written":10,"total":100,"failure":null}}"#
             )
         );
+    }
+
+    #[tokio::test]
+    async fn a_player_session_reaches_the_daemon_and_a_bad_one_does_not() {
+        let (server, mut handle) = listener().await;
+        tokio::spawn(server.run());
+
+        let mut client = connected(&handle).await;
+        within(client.send(
+            r#"{"kind":"playback_session","url":"http://rr1.googlevideo.com/videoplayback","body":"AQI="}"#,
+        ))
+        .await;
+        assert_eq!(
+            within(client.receive()).await.as_deref(),
+            Some(r#"{"kind":"refused","reason":"unsupported_url"}"#)
+        );
+        within(client.send(
+            r#"{"kind":"playback_session","url":"https://rr1.googlevideo.com/videoplayback","body":"AQI="}"#,
+        ))
+        .await;
+        assert_eq!(
+            within(client.receive()).await.as_deref(),
+            Some(r#"{"kind":"playback_session_noted"}"#)
+        );
+
+        let (url, body) = within(async {
+            loop {
+                if let super::CaptureEvent::PlaybackSession { url, body } =
+                    handle.next_event().await.expect("the listener runs")
+                {
+                    break (url, body);
+                }
+            }
+        })
+        .await;
+        assert_eq!(url.as_str(), "https://rr1.googlevideo.com/videoplayback");
+        assert_eq!(body, [1, 2]);
     }
 
     #[tokio::test]

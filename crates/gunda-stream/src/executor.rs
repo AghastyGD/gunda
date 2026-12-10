@@ -40,6 +40,7 @@ use crate::presentation::{self, Presentation};
 use crate::resume::{
     PlanFingerprint, ResumePersistence, StreamResumeState, StreamResumeStore, TrackCheckpoint,
 };
+use crate::sabr::{SabrTransfer, request_is_sabr};
 
 const MAX_MANIFEST_BYTES: usize = 8 * 1024 * 1024;
 
@@ -185,7 +186,15 @@ impl fmt::Display for StreamRestartResetError {
 
 impl Error for StreamRestartResetError {}
 
-pub struct StreamPreparedTransfer {
+/// A transfer ready to run: segments from a manifest, or a SABR session.
+pub struct StreamPreparedTransfer(Prepared);
+
+enum Prepared {
+    Planned(PlannedTransfer),
+    Sabr(SabrTransfer),
+}
+
+pub(crate) struct PlannedTransfer {
     client: Arc<HttpClient>,
     id: DownloadId,
     plan: TrackPlan,
@@ -201,15 +210,15 @@ pub struct StreamPreparedTransfer {
 }
 
 pub struct StreamStagedTransfer {
-    id: DownloadId,
-    destination: DownloadDestination,
+    pub(crate) id: DownloadId,
+    pub(crate) destination: DownloadDestination,
     /// Fetched bytes; progress is reported against this.
-    written_bytes: u64,
+    pub(crate) written_bytes: u64,
     /// Published file length, which can differ after muxing.
-    published_bytes: u64,
-    content_type: Option<String>,
-    resume_store: Option<Arc<dyn ResumePersistence>>,
-    staging_paths: Vec<PathBuf>,
+    pub(crate) published_bytes: u64,
+    pub(crate) content_type: Option<String>,
+    pub(crate) resume_store: Option<Arc<dyn ResumePersistence>>,
+    pub(crate) staging_paths: Vec<PathBuf>,
 }
 
 /// A whole resource or one byte interval of a larger one.
@@ -245,6 +254,16 @@ impl DownloadExecutor for StreamExecutor {
     type Prepared = StreamPreparedTransfer;
 
     async fn prepare(&self, input: ExecutionInput) -> Result<Self::Prepared, DownloadFailure> {
+        if request_is_sabr(&input.request) {
+            return SabrTransfer::prepare(
+                Arc::clone(&self.client),
+                self.resume_store.clone(),
+                input,
+            )
+            .await
+            .map(|transfer| StreamPreparedTransfer(Prepared::Sabr(transfer)));
+        }
+
         let ExecutionInput {
             id,
             request,
@@ -281,29 +300,8 @@ impl DownloadExecutor for StreamExecutor {
         let fingerprint = PlanFingerprint::of(&plan, request.url());
         let resume = match &self.resume_store {
             Some(store) => {
-                let state = match store.find_state(id).await.map_err(|error| {
-                    storage_failure_with("could not load segmented resume state", error.kind())
-                })? {
-                    Some(state) => {
-                        if state.fingerprint() != fingerprint || state.tracks().len() != track_count
-                        {
-                            return Err(recovery_integrity(
-                                "saved progress does not match this presentation",
-                            ));
-                        }
-                        validate_track_bounds(&state, &plan)?;
-                        state
-                    }
-                    None => store
-                        .initialize_state(id, fingerprint, track_count)
-                        .await
-                        .map_err(|error| {
-                            storage_failure_with(
-                                "could not initialize segmented resume state",
-                                error.kind(),
-                            )
-                        })?,
-                };
+                let state = load_resume(store.as_ref(), id, fingerprint, track_count).await?;
+                validate_track_bounds(&state, &plan)?;
 
                 if !total_is_estimated
                     && let (Some(saved), Some(now)) = (progress.total_bytes(), total_bytes)
@@ -326,7 +324,7 @@ impl DownloadExecutor for StreamExecutor {
             None => None,
         };
 
-        Ok(StreamPreparedTransfer {
+        Ok(StreamPreparedTransfer(Prepared::Planned(PlannedTransfer {
             client: Arc::clone(&self.client),
             id,
             plan,
@@ -339,7 +337,7 @@ impl DownloadExecutor for StreamExecutor {
             planned_destination,
             resume_store: self.resume_store.clone(),
             resume,
-        })
+        })))
     }
 }
 
@@ -560,7 +558,7 @@ async fn resource_length(client: &HttpClient, request: &RequestContext) -> Optio
 
 /// Names the output after the media it will contain. A filename the caller
 /// chose wins; otherwise only the extension is replaced.
-fn name_output(
+pub(crate) fn name_output(
     destination: DownloadDestination,
     manifest_url: &Url,
     container: Option<Container>,
@@ -601,6 +599,69 @@ fn replace_extension(name: &str, container: Option<Container>) -> String {
 }
 
 impl PreparedTransfer for StreamPreparedTransfer {
+    type Staged = StreamStagedTransfer;
+
+    fn resource(&self) -> ResourceDescriptor {
+        match &self.0 {
+            Prepared::Planned(transfer) => transfer.resource(),
+            Prepared::Sabr(transfer) => transfer.resource(),
+        }
+    }
+
+    fn total_bytes(&self) -> Option<u64> {
+        match &self.0 {
+            Prepared::Planned(transfer) => transfer.total_bytes(),
+            Prepared::Sabr(transfer) => transfer.total_bytes(),
+        }
+    }
+
+    fn total_bytes_is_estimated(&self) -> bool {
+        match &self.0 {
+            Prepared::Planned(transfer) => transfer.total_bytes_is_estimated(),
+            Prepared::Sabr(transfer) => transfer.total_bytes_is_estimated(),
+        }
+    }
+
+    fn starting_bytes(&self) -> u64 {
+        match &self.0 {
+            Prepared::Planned(transfer) => transfer.starting_bytes(),
+            Prepared::Sabr(transfer) => transfer.starting_bytes(),
+        }
+    }
+
+    fn supports_pause(&self) -> bool {
+        match &self.0 {
+            Prepared::Planned(transfer) => transfer.supports_pause(),
+            Prepared::Sabr(transfer) => transfer.supports_pause(),
+        }
+    }
+
+    fn stopped_progress_may_rewind(&self) -> bool {
+        true
+    }
+
+    fn planned_destination(&self) -> ResolvedDestination {
+        match &self.0 {
+            Prepared::Planned(transfer) => transfer.planned_destination(),
+            Prepared::Sabr(transfer) => transfer.planned_destination(),
+        }
+    }
+
+    async fn transfer_controlled(
+        self,
+        progress: TransferProgress,
+        cancellation: DownloadCancellation,
+    ) -> Result<TransferOutcome<Self::Staged>, DownloadFailure> {
+        match self.0 {
+            Prepared::Planned(transfer) => {
+                transfer.transfer_controlled(progress, cancellation).await
+            }
+            Prepared::Sabr(transfer) => transfer.transfer_controlled(progress, cancellation).await,
+        }
+    }
+}
+
+impl PreparedTransfer for PlannedTransfer {
     type Staged = StreamStagedTransfer;
 
     fn resource(&self) -> ResourceDescriptor {
@@ -687,7 +748,7 @@ impl PreparedTransfer for StreamPreparedTransfer {
     }
 }
 
-impl StreamPreparedTransfer {
+impl PlannedTransfer {
     /// Fetches each track into its own staging file and muxes them into the
     /// partial file. A pause keeps the track files for the next attempt.
     async fn transfer_muxed(
@@ -796,8 +857,7 @@ impl StreamPreparedTransfer {
                     self.resume_store.as_deref(),
                     &mut resume,
                     track,
-                    next_resource,
-                    written,
+                    TrackCheckpoint::new(next_resource, written),
                 )
                 .await?;
                 return Ok((written, true));
@@ -833,8 +893,7 @@ impl StreamPreparedTransfer {
                             self.resume_store.as_deref(),
                             &mut resume,
                             track,
-                            next_resource,
-                            resource_start,
+                            TrackCheckpoint::new(next_resource, resource_start),
                         )
                         .await?;
                         return Ok((resource_start, true));
@@ -847,8 +906,7 @@ impl StreamPreparedTransfer {
                             self.resume_store.as_deref(),
                             &mut resume,
                             track,
-                            next_resource,
-                            resource_start,
+                            TrackCheckpoint::new(next_resource, resource_start),
                         )
                         .await?;
                         return Err(error);
@@ -874,8 +932,7 @@ impl StreamPreparedTransfer {
                     self.resume_store.as_deref(),
                     &mut resume,
                     track,
-                    next_resource,
-                    written,
+                    TrackCheckpoint::new(next_resource, written),
                 )
                 .await?;
                 last_checkpoint_bytes = written;
@@ -889,8 +946,7 @@ impl StreamPreparedTransfer {
             self.resume_store.as_deref(),
             &mut resume,
             track,
-            next_resource,
-            written,
+            TrackCheckpoint::new(next_resource, written),
         )
         .await?;
 
@@ -898,7 +954,7 @@ impl StreamPreparedTransfer {
     }
 }
 
-fn track_path(directory: &Path, id: DownloadId, track: u8) -> PathBuf {
+pub(crate) fn track_path(directory: &Path, id: DownloadId, track: u8) -> PathBuf {
     let partial = partial_path(directory, id);
     let mut name = partial.file_name().unwrap_or_default().to_owned();
 
@@ -915,7 +971,7 @@ fn staged_path(directory: &Path, id: DownloadId, track: usize, track_count: usiz
     }
 }
 
-async fn open_track(
+pub(crate) async fn open_track(
     path: &Path,
     durable_bytes: u64,
     resuming: bool,
@@ -972,7 +1028,7 @@ async fn open_track(
     Ok(file)
 }
 
-async fn truncate_track(file: &mut File, bytes: u64) -> Result<(), DownloadFailure> {
+pub(crate) async fn truncate_track(file: &mut File, bytes: u64) -> Result<(), DownloadFailure> {
     file.flush().await.map_err(staging_failure)?;
     file.set_len(bytes).await.map_err(staging_failure)?;
     file.seek(SeekFrom::End(0)).await.map_err(staging_failure)?;
@@ -980,14 +1036,13 @@ async fn truncate_track(file: &mut File, bytes: u64) -> Result<(), DownloadFailu
     Ok(())
 }
 
-async fn checkpoint_track(
+pub(crate) async fn checkpoint_track(
     file: &mut File,
     id: DownloadId,
     store: Option<&dyn ResumePersistence>,
     resume: &mut Option<&mut StreamResumeState>,
     track: u8,
-    next_resource: usize,
-    durable_bytes: u64,
+    checkpoint: TrackCheckpoint,
 ) -> Result<(), DownloadFailure> {
     file.flush().await.map_err(staging_failure)?;
     file.sync_all().await.map_err(staging_failure)?;
@@ -1003,10 +1058,7 @@ async fn checkpoint_track(
     })?;
 
     let candidate = state
-        .with_track(
-            usize::from(track),
-            TrackCheckpoint::new(next_resource, durable_bytes),
-        )
+        .with_track(usize::from(track), checkpoint)
         .map_err(|_| recovery_integrity("segmented checkpoint cannot move backwards"))?;
     let persisted = store
         .save_state(id, candidate.clone())
@@ -1025,7 +1077,7 @@ async fn checkpoint_track(
     Ok(())
 }
 
-async fn remove_staging_file(path: &Path) -> io::Result<()> {
+pub(crate) async fn remove_staging_file(path: &Path) -> io::Result<()> {
     match tokio::fs::symlink_metadata(path).await {
         Ok(metadata) if metadata.file_type().is_file() => tokio::fs::remove_file(path).await,
         Ok(_) => Err(io::Error::new(
@@ -1037,7 +1089,11 @@ async fn remove_staging_file(path: &Path) -> io::Result<()> {
     }
 }
 
-async fn cleanup_staging(paths: &[PathBuf], store: Option<&dyn ResumePersistence>, id: DownloadId) {
+pub(crate) async fn cleanup_staging(
+    paths: &[PathBuf],
+    store: Option<&dyn ResumePersistence>,
+    id: DownloadId,
+) {
     for path in paths {
         let _ = remove_staging_file(path).await;
     }
@@ -1062,8 +1118,36 @@ fn validate_track_bounds(
     Ok(())
 }
 
+/// Loads a download's checkpoints, or starts them when there are none.
+pub(crate) async fn load_resume(
+    store: &dyn ResumePersistence,
+    id: DownloadId,
+    fingerprint: PlanFingerprint,
+    track_count: usize,
+) -> Result<StreamResumeState, DownloadFailure> {
+    let found = store.find_state(id).await.map_err(|error| {
+        storage_failure_with("could not load segmented resume state", error.kind())
+    })?;
+    match found {
+        Some(state) => {
+            if state.fingerprint() != fingerprint || state.tracks().len() != track_count {
+                return Err(recovery_integrity(
+                    "saved progress does not match this presentation",
+                ));
+            }
+            Ok(state)
+        }
+        None => store
+            .initialize_state(id, fingerprint, track_count)
+            .await
+            .map_err(|error| {
+                storage_failure_with("could not initialize segmented resume state", error.kind())
+            }),
+    }
+}
+
 /// Turns a muxing failure into a download failure.
-fn mux_failure(error: MuxError) -> DownloadFailure {
+pub(crate) fn mux_failure(error: MuxError) -> DownloadFailure {
     match error {
         // Malformed tracks are the origin's media, not a local fault.
         MuxError::Malformed(_) | MuxError::Unsupported(_) => DownloadFailure::new(
@@ -1185,7 +1269,7 @@ pub(crate) fn not_textual() -> DownloadFailure {
     )
 }
 
-fn size_overflow() -> DownloadFailure {
+pub(crate) fn size_overflow() -> DownloadFailure {
     DownloadFailure::new(
         FailureKind::Internal,
         "the staged media size exceeds the supported range",
@@ -1193,7 +1277,7 @@ fn size_overflow() -> DownloadFailure {
     )
 }
 
-fn recovery_integrity(message: &'static str) -> DownloadFailure {
+pub(crate) fn recovery_integrity(message: &'static str) -> DownloadFailure {
     DownloadFailure::new(FailureKind::Integrity, message, false)
 }
 
@@ -1201,7 +1285,10 @@ fn storage_failure(message: &'static str) -> DownloadFailure {
     storage_failure_with(message, RepositoryErrorKind::Internal)
 }
 
-fn storage_failure_with(message: &'static str, kind: RepositoryErrorKind) -> DownloadFailure {
+pub(crate) fn storage_failure_with(
+    message: &'static str,
+    kind: RepositoryErrorKind,
+) -> DownloadFailure {
     let retryable = matches!(
         kind,
         RepositoryErrorKind::Internal | RepositoryErrorKind::Unavailable
@@ -1210,7 +1297,7 @@ fn storage_failure_with(message: &'static str, kind: RepositoryErrorKind) -> Dow
     DownloadFailure::new(FailureKind::Storage, message, retryable)
 }
 
-fn http_failure(error: HttpError) -> DownloadFailure {
+pub(crate) fn http_failure(error: HttpError) -> DownloadFailure {
     let (kind, retryable) = match error {
         HttpError::UnexpectedStatus(status) if (400..500).contains(&status) => {
             (FailureKind::RemoteRejected, false)
@@ -1259,7 +1346,7 @@ pub(crate) fn manifest_failure(error: ManifestError) -> DownloadFailure {
     }
 }
 
-fn staging_failure(error: io::Error) -> DownloadFailure {
+pub(crate) fn staging_failure(error: io::Error) -> DownloadFailure {
     let (kind, retryable) = match error.kind() {
         io::ErrorKind::PermissionDenied => (FailureKind::PermissionDenied, false),
         io::ErrorKind::AlreadyExists => (FailureKind::Storage, false),
@@ -1270,7 +1357,7 @@ fn staging_failure(error: io::Error) -> DownloadFailure {
 }
 
 /// A failure that means the engine's own state is wrong, not the origin's.
-fn internal_failure(message: &'static str) -> DownloadFailure {
+pub(crate) fn internal_failure(message: &'static str) -> DownloadFailure {
     DownloadFailure::new(FailureKind::Internal, message, false)
 }
 
@@ -1298,7 +1385,7 @@ fn partial_failure(error: PartialDownloadError) -> DownloadFailure {
     }
 }
 
-fn finalization_failure(error: FinalizeError) -> DownloadFailure {
+pub(crate) fn finalization_failure(error: FinalizeError) -> DownloadFailure {
     match error {
         FinalizeError::InvalidFilename => DownloadFailure::new(
             FailureKind::Internal,
