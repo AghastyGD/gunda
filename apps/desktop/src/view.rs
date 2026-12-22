@@ -20,6 +20,8 @@ pub struct DownloadView {
     pub resume_available: bool,
     pub pause_supported: bool,
     pub completion_pending: bool,
+    /// Place among waiting downloads, from 1.
+    pub queue_position: Option<u32>,
 }
 
 impl DownloadView {
@@ -78,6 +80,7 @@ impl DownloadView {
             resume_available: false,
             pause_supported: false,
             completion_pending: false,
+            queue_position: None,
         }
     }
 
@@ -178,6 +181,7 @@ pub(crate) mod tests {
             resume_available: matches!(state, DownloadState::Paused | DownloadState::Interrupted),
             pause_supported: false,
             completion_pending: false,
+            queue_position: None,
         }
     }
 

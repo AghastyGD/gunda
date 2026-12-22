@@ -98,6 +98,16 @@ impl SqliteDownloadRepository {
     pub fn capture_store(&self) -> crate::SqliteCaptureStore {
         crate::SqliteCaptureStore::new(self.pool.clone())
     }
+
+    #[must_use]
+    pub fn queue_store(&self) -> crate::SqliteQueueStore {
+        crate::SqliteQueueStore::new(self.pool.clone())
+    }
+
+    #[must_use]
+    pub fn settings_store(&self) -> crate::SqliteSettingsStore {
+        crate::SqliteSettingsStore::new(self.pool.clone())
+    }
 }
 
 impl DownloadRepository for SqliteDownloadRepository {
@@ -610,11 +620,13 @@ async fn insert_download(
             downloaded_bytes,
             total_bytes,
             created_at_unix_ms,
-            updated_at_unix_ms
+            updated_at_unix_ms,
+            queue_position
         )
         VALUES (
             $1, $2, $3, $4, $5, $6, $7,
-            'queued', 0, NULL, $8, $8
+            'queued', 0, NULL, $8, $8,
+            (SELECT COALESCE(MAX(queue_position), 0) + 1 FROM downloads)
         )
         "#,
     )
@@ -1371,17 +1383,37 @@ mod tests {
             .await
             .expect("initial schema must be created");
 
-        let repository = SqliteDownloadRepository { pool };
-
-        let original = repository
-            .create(
-                sample_download(HeaderSensitivity::Public),
-                OffsetDateTime::UNIX_EPOCH,
+        // The row is written with the original columns; later code expects later schemas.
+        let download = sample_download(HeaderSensitivity::Public);
+        let directory = super::path_codec::encode(download.destination().directory())
+            .expect("the test directory must encode");
+        let id: i64 = sqlx::query_scalar(
+            r#"
+            INSERT INTO downloads (
+                source_url, origin, destination_directory, preferred_filename,
+                conflict_policy, state, downloaded_bytes, created_at_unix_ms, updated_at_unix_ms
             )
-            .await
-            .expect("job must be created using the original schema");
-
-        repository.close().await;
+            VALUES ($1, 'desktop', $2, 'file.iso', 'rename', 'queued', 0, 0, 0)
+            RETURNING id
+            "#,
+        )
+        .bind(download.request().url().as_str())
+        .bind(directory)
+        .fetch_one(&pool)
+        .await
+        .expect("job must be created using the original schema");
+        sqlx::query(
+            r#"
+            INSERT INTO download_headers (download_id, position, name, value, sensitivity)
+            VALUES ($1, 0, 'User-Agent', 'Gunda test', 'public')
+            "#,
+        )
+        .bind(id)
+        .execute(&pool)
+        .await
+        .expect("header must be created using the original schema");
+        pool.close().await;
+        let original = DownloadJob::new(test_id(id), download, OffsetDateTime::UNIX_EPOCH);
 
         let repository = SqliteDownloadRepository::open(&database_path)
             .await
@@ -1415,6 +1447,14 @@ mod tests {
         .expect("new metadata columns must exist");
 
         assert_eq!(metadata_is_absent, 1);
+
+        let queue_position: i64 =
+            sqlx::query_scalar("SELECT queue_position FROM downloads WHERE id = $1")
+                .bind(id)
+                .fetch_one(&repository.pool)
+                .await
+                .expect("the queue position column must exist");
+        assert_eq!(queue_position, id);
 
         repository.close().await;
     }

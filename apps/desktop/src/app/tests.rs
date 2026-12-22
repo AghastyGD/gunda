@@ -15,6 +15,7 @@ fn desktop(snapshot: Snapshot) -> Desktop {
         capture_open: false,
         capture_start: None,
         add_open: false,
+        settings: None,
         url: String::new(),
         destination: None,
         picker: None,

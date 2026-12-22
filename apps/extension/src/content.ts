@@ -4,15 +4,19 @@ const FACEBOOK_MEDIA_PATH = /^\/(?:reel\/\d+|(?:[^/]+\/)?videos\/(?:[^/]+\/)?\d+
 const REDDIT_POST_PATH = /\/comments\/([a-z0-9]+)(?:\/|$)/i;
 const REDDIT_PLAYLIST_PATH = /\/(?:HLS|DASH)Playlist[^/]*\.(m3u8|mpd)$/i;
 const SHADOW_RESCAN_MS = 500;
-const OVERLAY_LABEL = 'Download';
+const OVERLAY_LABEL = 'Download with Gunda';
 const OVERLAY_MARGIN = 8;
+// Narrower players get the button without its label.
+const COMPACT_BELOW = 260;
 const DRAG_THRESHOLD = 4;
 const FORMATS_FRESH_MS = 30_000;
 const FORMATS_RETRY_MS = 1500;
 const HOVER_LOOKUP_MS = 400;
 const OVERLAY_POSITION_KEY = `overlay-position:${location.hostname}`;
 const DOWNLOAD_ICON =
-  '<svg width="12" height="12" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="M8 2.5v6.5m0 0 2.75-2.75M8 9 5.25 6.25M3 12.25h10" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+  '<svg width="17" height="17" viewBox="0 0 20 20" fill="none" aria-hidden="true"><path d="M10 2.75v8.5m0 0 3.5-3.5M10 11.25l-3.5-3.5M3.5 12.5v3.75h13V12.5" stroke="currentColor" stroke-width="2.6" stroke-linecap="round" stroke-linejoin="round"/></svg>';
+const CHEVRON_ICON =
+  '<svg width="14" height="14" viewBox="0 0 16 16" fill="none" aria-hidden="true"><path d="m4 6 4 4 4-4" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/></svg>';
 const OVERLAY_CSS = `
   .controls { all: initial; position: relative; display: inline-block; }
   .button {
@@ -21,26 +25,38 @@ const OVERLAY_CSS = `
     display: inline-flex;
     align-items: center;
     justify-content: center;
-    gap: 6px;
-    min-width: 96px;
-    padding: 9px 12px;
-    border: 1px solid rgba(55, 67, 82, .9);
-    border-radius: 6px;
-    background: rgba(19, 25, 34, .92);
-    color: #e5ebf2;
-    font: 600 12px/1 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    gap: 10px;
+    padding: 8px 12px 8px 15px;
+    border: 1px solid rgba(86, 98, 114, .6);
+    border-radius: 999px;
+    background: rgba(24, 28, 35, .94);
+    color: #e8edf3;
+    font: 500 13px/1 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
+    white-space: nowrap;
     cursor: pointer;
     touch-action: none;
     user-select: none;
-    box-shadow: 0 2px 10px rgba(0, 0, 0, .35);
+    box-shadow: 0 4px 16px rgba(0, 0, 0, .4);
     opacity: .9;
     transition: background-color .12s ease, border-color .12s ease, opacity .12s ease;
   }
-  .button:hover { background: rgba(35, 44, 56, .96); border-color: #4a5a6c; opacity: 1; }
+  .button:hover { background: rgba(34, 39, 48, .97); border-color: rgba(110, 124, 142, .7); opacity: 1; }
   .button:focus-visible { outline: 2px solid #519df0; outline-offset: 2px; opacity: 1; }
   .button:disabled { cursor: default; opacity: .62; }
   .button.dragging { cursor: grabbing; opacity: 1; }
-  .button svg { color: #519df0; flex: none; }
+  .button.compact { gap: 8px; padding: 8px 10px 8px 11px; }
+  .button.compact .label { display: none; }
+  .button svg { flex: none; }
+  .icon { display: inline-flex; color: #3d8fef; }
+  .menu {
+    display: inline-flex;
+    align-items: center;
+    align-self: stretch;
+    margin: -2px 0;
+    padding-left: 10px;
+    border-left: 1px solid rgba(255, 255, 255, .14);
+    color: #c9d1db;
+  }
   .panel {
     all: initial;
     box-sizing: border-box;
@@ -52,9 +68,9 @@ const OVERLAY_CSS = `
     max-height: 320px;
     overflow: auto;
     padding: 4px;
-    border: 1px solid #374352;
-    border-radius: 6px;
-    background: rgba(19, 25, 34, .98);
+    border: 1px solid rgba(86, 98, 114, .6);
+    border-radius: 12px;
+    background: rgba(24, 28, 35, .98);
     color: #e5ebf2;
     font-family: "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
     box-shadow: 0 10px 28px rgba(0, 0, 0, .45);
@@ -77,13 +93,13 @@ const OVERLAY_CSS = `
     display: block;
     width: 100%;
     padding: 8px;
-    border-radius: 4px;
-    color: #e5ebf2;
+    border-radius: 8px;
+    color: #e8edf3;
     font: 600 12px/1.3 "Segoe UI Variable Text", "Segoe UI", system-ui, sans-serif;
     text-align: left;
     cursor: pointer;
   }
-  .option:hover { background: #232c38; }
+  .option:hover { background: #262c36; }
   .option:focus-visible { outline: 1px solid #519df0; outline-offset: -1px; }
   .option:disabled { cursor: default; opacity: .55; }
   .details {
@@ -211,6 +227,7 @@ function positionOverlay(video: HTMLVideoElement): void {
   }
 
   overlay.host.style.display = 'block';
+  overlay.button.classList.toggle('compact', rect.width < COMPACT_BELOW);
   const width = overlay.button.offsetWidth;
   const height = overlay.button.offsetHeight;
   const left = overlayAnchor
@@ -696,10 +713,9 @@ function addOverlay(video: HTMLVideoElement): void {
   const button = document.createElement('button');
   button.type = 'button';
   button.className = 'button';
-  button.title = 'Download this video with Gunda';
   button.setAttribute('aria-haspopup', 'true');
   button.setAttribute('aria-expanded', 'false');
-  button.innerHTML = `${DOWNLOAD_ICON}<span class="label">${OVERLAY_LABEL}</span>`;
+  button.innerHTML = `<span class="icon">${DOWNLOAD_ICON}</span><span class="label">${OVERLAY_LABEL}</span><span class="menu">${CHEVRON_ICON}</span>`;
   button.addEventListener('pointerenter', () => prefetchFormats(video));
   button.addEventListener('pointerdown', (event) => dragOverlay(video, button, event));
   button.addEventListener('click', (event) => {

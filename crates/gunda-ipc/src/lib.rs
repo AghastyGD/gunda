@@ -11,7 +11,7 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader, ReadHalf, WriteHalf};
 use tokio::net::TcpStream;
 
 /// Version of the daemon protocol.
-pub const PROTOCOL_VERSION: u32 = 3;
+pub const PROTOCOL_VERSION: u32 = 4;
 
 /// Largest single protocol message accepted.
 pub const MAX_MESSAGE_BYTES: usize = 4 * 1024 * 1024;
@@ -151,6 +151,14 @@ pub enum Command {
     Cancel {
         id: i64,
     },
+    /// Moves a waiting download within the queue.
+    MoveInQueue {
+        id: i64,
+        to: QueueMove,
+    },
+    SetDownloadLimit {
+        limit: u8,
+    },
     SaveStatus {
         id: i64,
     },
@@ -173,6 +181,15 @@ pub enum Command {
     HostWindow {
         download: Option<i64>,
     },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum QueueMove {
+    Top,
+    Up,
+    Down,
+    Bottom,
 }
 
 /// A client message. `Hello` must be the first message on every connection.
@@ -268,6 +285,8 @@ pub struct JobView {
     pub resume_available: bool,
     pub pause_supported: bool,
     pub completion_pending: bool,
+    /// Place among waiting downloads, from 1.
+    pub queue_position: Option<u32>,
 }
 
 /// The current daemon state.
@@ -280,13 +299,14 @@ pub struct Snapshot {
     pub capture: Option<CaptureStatus>,
     pub capture_problem: Option<String>,
     pub notice: Option<String>,
+    pub download_limit: u8,
 }
 
 /// A message from the daemon.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum ServerMessage {
-    Snapshot { snapshot: Snapshot },
+    Snapshot { snapshot: Box<Snapshot> },
     Error { message: String },
     WindowHosted { accepted: bool },
     ShowWindow { download: Option<i64> },
@@ -475,7 +495,7 @@ pub async fn connect(endpoint: &str, token: &str) -> Result<(Connection, Snapsho
 
     let first: ServerMessage = connection.receive().await?;
     match first {
-        ServerMessage::Snapshot { snapshot } => Ok((connection, snapshot)),
+        ServerMessage::Snapshot { snapshot } => Ok((connection, *snapshot)),
         ServerMessage::Error { .. } => Err(IpcError::Unauthorized),
         ServerMessage::WindowHosted { .. } | ServerMessage::ShowWindow { .. } => {
             Err(IpcError::InvalidMessage)
@@ -516,7 +536,7 @@ mod tests {
         let destination = PathBuf::from("downloads");
         let output = destination.join("file.bin");
         let message = ServerMessage::Snapshot {
-            snapshot: Snapshot {
+            snapshot: Box::new(Snapshot {
                 jobs: vec![JobView {
                     id: 1,
                     name: "file.bin".into(),
@@ -533,11 +553,12 @@ mod tests {
                     resume_available: false,
                     pause_supported: false,
                     completion_pending: false,
+                    queue_position: None,
                 }],
                 active: Vec::new(),
                 notice: None,
                 ..Snapshot::default()
-            },
+            }),
         };
 
         let encoded = serde_json::to_vec(&message).unwrap();
@@ -550,6 +571,19 @@ mod tests {
 
         assert_eq!(job.destination.to_path().unwrap(), destination);
         assert_eq!(job.output.as_ref().unwrap().to_path().unwrap(), output);
+    }
+
+    #[test]
+    fn a_queue_move_is_named_in_snake_case() {
+        let command = Command::MoveInQueue {
+            id: 4,
+            to: QueueMove::Bottom,
+        };
+
+        assert_eq!(
+            serde_json::to_string(&command).unwrap(),
+            r#"{"command":"move_in_queue","id":4,"to":"bottom"}"#
+        );
     }
 
     #[cfg(unix)]
@@ -567,7 +601,7 @@ mod tests {
     #[test]
     fn snapshot_round_trips_capture_state() {
         let message = ServerMessage::Snapshot {
-            snapshot: Snapshot {
+            snapshot: Box::new(Snapshot {
                 captures: vec![CaptureView {
                     id: 7,
                     url: "https://cdn.example.test/master.m3u8".into(),
@@ -598,7 +632,7 @@ mod tests {
                     token: "a".repeat(64),
                 }),
                 ..Snapshot::default()
-            },
+            }),
         };
 
         let encoded = serde_json::to_vec(&message).unwrap();

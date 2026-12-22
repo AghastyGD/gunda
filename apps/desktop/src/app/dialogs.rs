@@ -35,6 +35,65 @@ impl Desktop {
         }
     }
 
+    pub(super) fn settings_dialog(&mut self, ctx: &egui::Context) {
+        let Some(mut limit) = self.settings else {
+            return;
+        };
+        let colors = Palette::new(self.dark);
+        let mut open = true;
+        let mut save = false;
+        let mut cancel = false;
+
+        egui::Window::new("Settings")
+            .id(egui::Id::new("settings"))
+            .open(&mut open)
+            .collapsible(false)
+            .resizable(false)
+            .default_width(360.0)
+            .anchor(egui::Align2::CENTER_CENTER, egui::Vec2::ZERO)
+            .show(ctx, |ui| {
+                ui.label(
+                    RichText::new("Simultaneous downloads")
+                        .size(11.0)
+                        .color(colors.muted),
+                );
+                ui.add_space(4.0);
+                ui.add(egui::Slider::new(&mut limit, 1..=10));
+                ui.add_space(16.0);
+                ui.separator();
+                ui.add_space(8.0);
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    if ui
+                        .add_enabled(
+                            !self.busy(),
+                            egui::Button::new(
+                                RichText::new("Save")
+                                    .color(colors.accent_ink)
+                                    .family(fonts::semibold()),
+                            )
+                            .fill(colors.accent)
+                            .min_size(egui::vec2(88.0, 36.0)),
+                        )
+                        .clicked()
+                    {
+                        save = true;
+                    }
+                    if ui
+                        .add(egui::Button::new("Cancel").min_size(egui::vec2(88.0, 36.0)))
+                        .clicked()
+                    {
+                        cancel = true;
+                    }
+                });
+            });
+
+        if save {
+            let sent = self.backend.set_download_limit(limit);
+            self.report_send(sent);
+        }
+        self.settings = (open && !save && !cancel).then_some(limit);
+    }
+
     pub(super) fn capture_dialog(&mut self, ctx: &egui::Context) {
         let Some(start) = self.capture_start.clone() else {
             return;
