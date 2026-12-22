@@ -18,6 +18,7 @@ use std::{
 
 use eframe::egui::{self, RichText};
 use gunda_core::download::{DownloadId, DownloadState};
+use gunda_ipc::QueueMove;
 
 use crate::{
     backend::{Backend, Command, Snapshot, TrackChoice},
@@ -57,6 +58,8 @@ pub struct Desktop {
     capture_open: bool,
     capture_start: Option<CaptureStart>,
     add_open: bool,
+    /// The limit being edited while Settings is open.
+    settings: Option<u8>,
     url: String,
     destination: Option<PathBuf>,
     picker: Option<mpsc::Receiver<Option<PathBuf>>>,
@@ -97,6 +100,7 @@ impl Desktop {
             capture_open: false,
             capture_start: None,
             add_open: false,
+            settings: None,
             url: String::new(),
             destination: directories::UserDirs::new()
                 .and_then(|dirs| dirs.download_dir().map(PathBuf::from)),
@@ -234,7 +238,12 @@ impl Desktop {
     }
 
     fn send(&mut self, command: Command) {
-        match self.backend.send(command) {
+        let sent = self.backend.send(command);
+        self.report_send(sent);
+    }
+
+    fn report_send(&mut self, result: Result<(), &'static str>) {
+        match result {
             Ok(()) => {
                 self.pending = true;
                 self.error = None;
@@ -257,6 +266,13 @@ impl Desktop {
                     self.add_open = true;
                     ui.close();
                 }
+                if ui
+                    .add_enabled(self.snapshot.ready, egui::Button::new("Settings…"))
+                    .clicked()
+                {
+                    self.settings = Some(self.snapshot.download_limit.max(1));
+                    ui.close();
+                }
                 ui.separator();
                 if ui.button("Exit").clicked() {
                     ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
@@ -269,6 +285,10 @@ impl Desktop {
                 {
                     self.show_selected();
                     ui.close();
+                }
+                if let Some(id) = self.selected {
+                    ui.separator();
+                    self.queue_actions(ui, id);
                 }
             });
             ui.menu_button("View", |ui| {
@@ -397,6 +417,39 @@ impl Desktop {
         });
     }
 
+    /// Menu entries that move a waiting download within the queue.
+    fn queue_actions(&mut self, ui: &mut egui::Ui, id: DownloadId) {
+        let waiting = self
+            .snapshot
+            .jobs
+            .iter()
+            .filter(|view| view.queue_position.is_some())
+            .count();
+        let place = self
+            .snapshot
+            .jobs
+            .iter()
+            .find(|view| view.id == id)
+            .and_then(|view| view.queue_position)
+            .and_then(|place| usize::try_from(place).ok());
+        let ready = !self.busy();
+        let ahead = ready && place.is_some_and(|place| place > 1);
+        let behind = ready && place.is_some_and(|place| place < waiting);
+
+        for (label, to, enabled) in [
+            ("Move to top", QueueMove::Top, ahead),
+            ("Move up", QueueMove::Up, ahead),
+            ("Move down", QueueMove::Down, behind),
+            ("Move to bottom", QueueMove::Bottom, behind),
+        ] {
+            if ui.add_enabled(enabled, egui::Button::new(label)).clicked() {
+                let sent = self.backend.move_in_queue(id, to);
+                self.report_send(sent);
+                ui.close();
+            }
+        }
+    }
+
     fn remaining(&self, view: &DownloadView) -> String {
         if !self.snapshot.active.contains(&view.id) || self.rate == 0 {
             return "-".into();
@@ -436,6 +489,7 @@ impl Desktop {
         }
         if ctx.input(|input| input.key_pressed(egui::Key::Escape)) {
             self.add_open = false;
+            self.settings = None;
             self.transfer = None;
             self.capture_start = None;
         }
@@ -577,6 +631,7 @@ impl Desktop {
             .frame(egui::Frame::new().fill(colors.background).inner_margin(8))
             .show(ui, |ui| self.table(ui));
         self.add_dialog(&ctx);
+        self.settings_dialog(&ctx);
         if self.capture_start.is_some() {
             self.capture_dialog(&ctx);
         } else {

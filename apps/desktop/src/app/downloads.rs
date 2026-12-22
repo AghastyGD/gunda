@@ -200,8 +200,11 @@ impl Desktop {
                         });
                         row.col(|ui| {
                             let color = self.state_color(view, active);
-                            let response =
-                                ui.label(RichText::new(view.label(active)).size(12.0).color(color));
+                            let label = match view.queue_position {
+                                Some(place) if !active => format!("Waiting · {place}"),
+                                _ => view.label(active).to_owned(),
+                            };
+                            let response = ui.label(RichText::new(label).size(12.0).color(color));
                             if let Some(error) = &view.error {
                                 response.on_hover_text(error);
                             }
@@ -229,8 +232,11 @@ impl Desktop {
                             ui.label(RichText::new(view.origin).size(11.0).color(colors.muted));
                         });
                         let response = row.response();
-                        if response.clicked() {
+                        if response.clicked() || response.secondary_clicked() {
                             self.selected = Some(view.id);
+                        }
+                        if view.queue_position.is_some() {
+                            response.context_menu(|ui| self.queue_actions(ui, view.id));
                         }
                         if response.double_clicked() {
                             self.selected = Some(view.id);

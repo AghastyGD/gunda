@@ -37,6 +37,7 @@ use gunda_core::{
 };
 #[cfg(test)]
 use gunda_http::{HttpClient, HttpExecutor};
+use gunda_ipc::QueueMove;
 #[cfg(test)]
 use gunda_storage::{RuntimeLease, SqliteDownloadRepository};
 #[cfg(test)]
@@ -67,6 +68,7 @@ pub struct Snapshot {
     pub capture: Option<Arc<CaptureStatus>>,
     pub capture_problem: Option<String>,
     pub notice: Option<String>,
+    pub download_limit: u8,
 }
 
 /// A resource the browser reported.
@@ -140,6 +142,10 @@ pub enum Command {
     Retry(DownloadId),
     Restart(DownloadId),
     SaveStatus(DownloadId),
+    #[cfg(not(test))]
+    MoveInQueue(DownloadId, QueueMove),
+    #[cfg(not(test))]
+    SetDownloadLimit(u8),
     #[cfg(not(test))]
     Pause(DownloadId),
     #[cfg(not(test))]
@@ -291,6 +297,33 @@ impl Backend {
             };
 
             control.request_pause()
+        }
+    }
+
+    pub fn move_in_queue(&self, id: DownloadId, to: QueueMove) -> Result<(), &'static str> {
+        #[cfg(not(test))]
+        {
+            self.send(Command::MoveInQueue(id, to))
+        }
+
+        // The in-process engine has no queue order.
+        #[cfg(test)]
+        {
+            let _ = (id, to);
+            Err("The queue cannot be changed here.")
+        }
+    }
+
+    pub fn set_download_limit(&self, limit: u8) -> Result<(), &'static str> {
+        #[cfg(not(test))]
+        {
+            self.send(Command::SetDownloadLimit(limit))
+        }
+
+        #[cfg(test)]
+        {
+            let _ = limit;
+            Err("Settings cannot be changed here.")
         }
     }
 }

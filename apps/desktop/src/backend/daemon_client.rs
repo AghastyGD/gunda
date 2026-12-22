@@ -139,7 +139,7 @@ async fn run_connected(
         match wake {
             Wake::Daemon(Some(message)) => match *message {
                 ServerMessage::Snapshot { snapshot: daemon } => {
-                    apply_daemon_snapshot(&mut snapshot, daemon);
+                    apply_daemon_snapshot(&mut snapshot, *daemon);
                     publish(sender, ctx, snapshot.clone());
                 }
                 ServerMessage::Error { message } => {
@@ -210,6 +210,8 @@ fn handle_command(command: Command, snapshot: &mut Snapshot) -> Option<IpcComman
         Command::Restart(id) => Some(IpcCommand::Restart { id: id.value() }),
         Command::Cancel(id) => Some(IpcCommand::Cancel { id: id.value() }),
         Command::SaveStatus(id) => Some(IpcCommand::SaveStatus { id: id.value() }),
+        Command::MoveInQueue(id, to) => Some(IpcCommand::MoveInQueue { id: id.value(), to }),
+        Command::SetDownloadLimit(limit) => Some(IpcCommand::SetDownloadLimit { limit }),
     }
 }
 
@@ -234,6 +236,7 @@ fn apply_daemon_snapshot(snapshot: &mut Snapshot, daemon: IpcSnapshot) {
     });
     snapshot.capture_problem = daemon.capture_problem;
     snapshot.notice = daemon.notice;
+    snapshot.download_limit = daemon.download_limit;
     snapshot.ready = true;
 }
 
@@ -321,6 +324,7 @@ fn to_download_view(job: gunda_ipc::JobView) -> Option<DownloadView> {
         resume_available: job.resume_available,
         pause_supported: job.pause_supported,
         completion_pending: job.completion_pending,
+        queue_position: job.queue_position,
     })
 }
 

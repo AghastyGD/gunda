@@ -3,8 +3,8 @@ use std::time::Duration;
 use gunda_capture::test_client::TestClient;
 use gunda_capture::{endpoint_path, load_token, token_path};
 use gunda_ipc::{
-    CaptureTrackChoice, ClientMessage, Command, Connection, NativePath, ServerMessage, Snapshot,
-    connect, read_endpoint,
+    CaptureTrackChoice, ClientMessage, Command, Connection, NativePath, QueueMove, ServerMessage,
+    Snapshot, connect, read_endpoint,
 };
 use tempfile::tempdir;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
@@ -783,6 +783,101 @@ async fn daemon_accepts_a_job_and_reports_completion() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_download_moved_to_the_top_starts_next_and_the_limit_is_kept() {
+    let directory = tempdir().unwrap();
+    let (address, mut requests) = recording_server().await;
+    let daemon = tokio::spawn(gundad::run(directory.path().to_path_buf()));
+    let endpoint = wait_for_endpoint(directory.path()).await;
+    let token = load_token(&directory.path().join("gundad-token"))
+        .unwrap()
+        .unwrap();
+    let (mut connection, initial) = connect(&endpoint, token.as_str()).await.unwrap();
+    assert_eq!(initial.download_limit, 3);
+    let command = |command| ClientMessage::Command { command };
+    connection
+        .send(&command(Command::SetDownloadLimit { limit: 1 }))
+        .await
+        .unwrap();
+    for name in ["hold", "second", "third"] {
+        connection
+            .send(&command(Command::Create {
+                url: format!("http://{address}/{name}"),
+                directory: NativePath::from_path(directory.path()).unwrap(),
+                preferred_filename: Some(format!("{name}.bin")),
+                selection: None,
+                page_url: None,
+                page_title: None,
+                engine: Some("http".into()),
+            }))
+            .await
+            .unwrap();
+    }
+    let place = |snapshot: &Snapshot, name: &str| {
+        snapshot
+            .jobs
+            .iter()
+            .find(|job| job.name == format!("{name}.bin"))
+            .and_then(|job| job.queue_position)
+    };
+    let queued = wait_for(&mut connection, |snapshot| {
+        place(snapshot, "third").is_some()
+    })
+    .await;
+    assert_eq!(place(&queued, "second"), Some(1));
+    assert_eq!(place(&queued, "third"), Some(2));
+    assert_eq!(requests.recv().await.as_deref(), Some("/hold"));
+
+    let id = |snapshot: &Snapshot, name: &str| {
+        snapshot
+            .jobs
+            .iter()
+            .find(|job| job.name == format!("{name}.bin"))
+            .unwrap()
+            .id
+    };
+    connection
+        .send(&command(Command::MoveInQueue {
+            id: id(&queued, "third"),
+            to: QueueMove::Top,
+        }))
+        .await
+        .unwrap();
+    let moved = wait_for(&mut connection, |snapshot| {
+        place(snapshot, "third") == Some(1)
+    })
+    .await;
+    assert_eq!(place(&moved, "second"), Some(2));
+    connection
+        .send(&command(Command::Cancel {
+            id: id(&moved, "hold"),
+        }))
+        .await
+        .unwrap();
+
+    let mut order = Vec::new();
+    while order.len() < 2 {
+        let path = timeout(Duration::from_secs(5), requests.recv())
+            .await
+            .expect("both waiting downloads must start")
+            .unwrap();
+        if path != "/hold" && !order.contains(&path) {
+            order.push(path);
+        }
+    }
+    assert_eq!(order, ["/third", "/second"]);
+    drop(connection);
+    daemon.abort();
+    let _ = daemon.await;
+    std::fs::remove_file(directory.path().join("gundad.endpoint")).unwrap();
+
+    let daemon = tokio::spawn(gundad::run(directory.path().to_path_buf()));
+    let endpoint = wait_for_endpoint(directory.path()).await;
+    let (_connection, initial) = connect(&endpoint, token.as_str()).await.unwrap();
+    assert_eq!(initial.download_limit, 1);
+    daemon.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn daemon_rejects_a_client_with_the_wrong_token() {
     let directory = tempdir().unwrap();
     let daemon = tokio::spawn(gundad::run(directory.path().to_path_buf()));
@@ -884,7 +979,7 @@ async fn wait_for_completed(connection: &mut Connection) -> Snapshot {
                 ServerMessage::Snapshot { snapshot }
                     if snapshot.jobs.iter().any(|job| job.state == "completed") =>
                 {
-                    return snapshot;
+                    return *snapshot;
                 }
                 ServerMessage::Snapshot { .. }
                 | ServerMessage::WindowHosted { .. }
@@ -902,7 +997,7 @@ async fn wait_for_capture(connection: &mut Connection) -> Snapshot {
         loop {
             match connection.receive::<ServerMessage>().await.unwrap() {
                 ServerMessage::Snapshot { snapshot } if !snapshot.captures.is_empty() => {
-                    return snapshot;
+                    return *snapshot;
                 }
                 ServerMessage::Snapshot { .. }
                 | ServerMessage::WindowHosted { .. }
@@ -920,7 +1015,7 @@ async fn wait_for_tracks(connection: &mut Connection) -> Snapshot {
         loop {
             match connection.receive::<ServerMessage>().await.unwrap() {
                 ServerMessage::Snapshot { snapshot } if snapshot.capture_tracks.is_some() => {
-                    return snapshot;
+                    return *snapshot;
                 }
                 ServerMessage::Snapshot { .. }
                 | ServerMessage::WindowHosted { .. }
@@ -940,7 +1035,7 @@ async fn wait_for_state(connection: &mut Connection, state: &str) -> Snapshot {
                 ServerMessage::Snapshot { snapshot }
                     if snapshot.jobs.iter().any(|job| job.state == state) =>
                 {
-                    return snapshot;
+                    return *snapshot;
                 }
                 ServerMessage::Snapshot { .. }
                 | ServerMessage::WindowHosted { .. }
@@ -951,6 +1046,22 @@ async fn wait_for_state(connection: &mut Connection, state: &str) -> Snapshot {
     })
     .await
     .expect("daemon must report the expected job state")
+}
+
+async fn wait_for(connection: &mut Connection, ready: impl Fn(&Snapshot) -> bool) -> Snapshot {
+    timeout(Duration::from_secs(5), async {
+        loop {
+            match connection.receive::<ServerMessage>().await.unwrap() {
+                ServerMessage::Snapshot { snapshot } if ready(&snapshot) => return *snapshot,
+                ServerMessage::Snapshot { .. }
+                | ServerMessage::WindowHosted { .. }
+                | ServerMessage::ShowWindow { .. } => {}
+                ServerMessage::Error { message } => panic!("daemon error: {message}"),
+            }
+        }
+    })
+    .await
+    .expect("daemon must reach the expected state")
 }
 
 fn capture_address(endpoint: &str) -> std::net::SocketAddr {
@@ -1186,6 +1297,37 @@ async fn read_request(socket: &mut tokio::net::TcpStream) -> String {
         head.push(byte[0]);
     }
     String::from_utf8(head).unwrap()
+}
+
+/// Reports each request path; `/hold` never answers, other paths get a short file.
+async fn recording_server() -> (
+    std::net::SocketAddr,
+    tokio::sync::mpsc::UnboundedReceiver<String>,
+) {
+    let listener = TcpListener::bind(("127.0.0.1", 0)).await.unwrap();
+    let address = listener.local_addr().unwrap();
+    let (paths, received) = tokio::sync::mpsc::unbounded_channel();
+    tokio::spawn(async move {
+        loop {
+            let (mut socket, _) = listener.accept().await.unwrap();
+            let paths = paths.clone();
+            tokio::spawn(async move {
+                let request = read_request(&mut socket).await;
+                let path = request.split(' ').nth(1).unwrap_or_default().to_owned();
+                let _ = paths.send(path.clone());
+                if path == "/hold" {
+                    tokio::time::sleep(Duration::from_secs(60)).await;
+                    return;
+                }
+                let _ = socket
+                    .write_all(
+                        b"HTTP/1.1 200 OK\r\ncontent-length: 4\r\nconnection: close\r\n\r\ndata",
+                    )
+                    .await;
+            });
+        }
+    });
+    (address, received)
 }
 
 async fn slow_server() -> (std::net::SocketAddr, tokio::task::JoinHandle<()>) {

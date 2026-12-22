@@ -30,9 +30,12 @@ use gunda_http::{HttpClient, HttpError, HttpExecutor, title_filename, url_filena
 use gunda_ipc::{
     CaptureStatus as IpcCaptureStatus, CaptureTrackChoice, CaptureTrackView, CaptureTracks,
     CaptureView, ClientMessage, Command, Connection, JobView, NativePath, PROTOCOL_VERSION,
-    ServerMessage, Snapshot,
+    QueueMove, ServerMessage, Snapshot,
 };
-use gunda_storage::{RuntimeLease, SqliteCaptureStore, SqliteDownloadRepository, StoredCapture};
+use gunda_storage::{
+    RuntimeLease, SqliteCaptureStore, SqliteDownloadRepository, SqliteQueueStore,
+    SqliteSettingsStore, StoredCapture,
+};
 use gunda_stream::{
     FragmentedTracks, LAYOUT_BYTES, PresentationTrack, SabrFormat, StreamExecutor, TrackKind,
     TrackSize, fragmented_tracks, sabr_selection, selection_formats, session_formats,
@@ -47,7 +50,8 @@ use url::Url;
 use crate::credentials::{CredentialVault, keyring_key, no_keyring};
 
 const MAX_AUTOMATIC_ATTEMPTS: u8 = 3;
-const MAX_CONCURRENT_DOWNLOADS: usize = 3;
+const DEFAULT_DOWNLOAD_LIMIT: u8 = 3;
+const MAX_DOWNLOAD_LIMIT: u8 = 10;
 const GREETING_DEADLINE: Duration = Duration::from_secs(10);
 const CAPTURE_PORT: u16 = 48_123;
 const MAX_PAIRED_CAPTURES: usize = 16;
@@ -234,6 +238,11 @@ struct Daemon {
     capture_problem: Option<String>,
     capture_tracks: Option<CaptureTracks>,
     capture_store: SqliteCaptureStore,
+    queue_store: SqliteQueueStore,
+    settings_store: SqliteSettingsStore,
+    // A download created after the last load is behind every known one.
+    queue: HashMap<DownloadId, i64>,
+    download_limit: u8,
     // How many reports each stored capture had when written.
     stored_captures: HashMap<CandidateId, u32>,
     // `None` records a file that is not one fragmented track.
@@ -272,6 +281,8 @@ impl Daemon {
             Command::Retry { id } => self.retry(download_id(id)?).await,
             Command::Restart { id } => self.restart(download_id(id)?).await,
             Command::Cancel { id } => self.cancel(download_id(id)?).await,
+            Command::MoveInQueue { id, to } => self.move_in_queue(download_id(id)?, to).await,
+            Command::SetDownloadLimit { limit } => self.set_download_limit(limit).await,
             Command::SaveStatus { id } => self.save_status(download_id(id)?).await,
             Command::InspectCapture { id } => self.inspect_capture(id),
             Command::DownloadCapture {
@@ -913,14 +924,67 @@ impl Daemon {
             .unwrap_or(JobEngine::Http)
     }
 
-    fn schedule_jobs(&mut self) {
-        while self.active_jobs.len() < MAX_CONCURRENT_DOWNLOADS {
-            let Some(job) = self.manager.jobs().into_iter().find(|job| {
+    /// Waiting downloads in the order they start.
+    fn waiting(&self) -> Vec<(DownloadId, i64)> {
+        let mut waiting: Vec<_> = self
+            .manager
+            .jobs()
+            .into_iter()
+            .filter(|job| {
                 job.state() == DownloadState::Queued && !self.active_jobs.contains_key(&job.id())
-            }) else {
-                break;
+            })
+            .map(|job| {
+                let id = job.id();
+                (id, self.queue.get(&id).copied().unwrap_or(i64::MAX))
+            })
+            .collect();
+        waiting.sort_unstable_by_key(|(id, position)| (*position, *id));
+        waiting
+    }
+
+    async fn move_in_queue(&mut self, id: DownloadId, to: QueueMove) -> Result<(), String> {
+        let positions = self
+            .queue_store
+            .positions()
+            .await
+            .map_err(|_| "Could not change the queue.".to_string())?;
+        let last = positions.iter().map(|(_, position)| *position).max();
+        self.queue = positions.into_iter().collect();
+
+        let changes = queue_move(&self.waiting(), last.unwrap_or(0), id, to)
+            .ok_or_else(|| "Only waiting downloads can be moved.".to_string())?;
+        if changes.is_empty() {
+            return Ok(());
+        }
+        self.queue_store
+            .set_positions(&changes)
+            .await
+            .map_err(|_| "Could not change the queue.".to_string())?;
+        self.queue.extend(changes);
+        Ok(())
+    }
+
+    async fn set_download_limit(&mut self, limit: u8) -> Result<(), String> {
+        if !(1..=MAX_DOWNLOAD_LIMIT).contains(&limit) {
+            return Err(format!(
+                "Choose between 1 and {MAX_DOWNLOAD_LIMIT} downloads at a time."
+            ));
+        }
+        self.settings_store
+            .set_max_concurrent_downloads(limit)
+            .await
+            .map_err(|_| "Could not save the setting.".to_string())?;
+        self.download_limit = limit;
+        Ok(())
+    }
+
+    fn schedule_jobs(&mut self) {
+        let waiting = self.waiting();
+        let free = usize::from(self.download_limit).saturating_sub(self.active_jobs.len());
+        for (id, _) in waiting.into_iter().take(free) {
+            let Some(job) = self.manager.job(id) else {
+                continue;
             };
-            let id = job.id();
             let engine = self
                 .pending_engines
                 .remove(&id)
@@ -1015,10 +1079,17 @@ impl Daemon {
     }
 
     async fn snapshot(&self) -> Result<Snapshot, gunda_ipc::IpcError> {
+        let places: HashMap<DownloadId, u32> = self
+            .waiting()
+            .into_iter()
+            .zip(1..)
+            .map(|((id, _), place)| (id, place))
+            .collect();
         let mut jobs = Vec::new();
 
         for job in self.manager.jobs() {
-            jobs.push(self.job_view(&job).await?);
+            let place = places.get(&job.id()).copied();
+            jobs.push(self.job_view(&job, place).await?);
         }
 
         Ok(Snapshot {
@@ -1043,10 +1114,15 @@ impl Daemon {
             }),
             capture_problem: self.capture_problem.clone(),
             notice: self.notice.clone(),
+            download_limit: self.download_limit,
         })
     }
 
-    async fn job_view(&self, job: &DownloadJob) -> Result<JobView, gunda_ipc::IpcError> {
+    async fn job_view(
+        &self,
+        job: &DownloadJob,
+        queue_position: Option<u32>,
+    ) -> Result<JobView, gunda_ipc::IpcError> {
         let id = job.id();
         let active = self.active_jobs.get(&id);
         let resume_available = if active.is_some() {
@@ -1085,6 +1161,7 @@ impl Daemon {
             resume_available,
             pause_supported: active.is_some_and(DownloadCancellation::pause_supported),
             completion_pending: self.pending_outputs.contains_key(&id),
+            queue_position,
         })
     }
 }
@@ -1112,6 +1189,20 @@ pub async fn run_with(directory: PathBuf, keyring: CredentialKeyring) -> Result<
     let http_store = repository.http_resume_store();
     let stream_store = repository.stream_resume_store();
     let capture_store = repository.capture_store();
+    let queue_store = repository.queue_store();
+    let settings_store = repository.settings_store();
+    let queue = queue_store
+        .positions()
+        .await
+        .map_err(|_| DaemonError::Config("Could not load saved downloads."))?
+        .into_iter()
+        .collect();
+    let download_limit = settings_store
+        .max_concurrent_downloads()
+        .await
+        .map_err(|_| DaemonError::Config("Could not load settings."))?
+        .filter(|limit| (1..=MAX_DOWNLOAD_LIMIT).contains(limit))
+        .unwrap_or(DEFAULT_DOWNLOAD_LIMIT);
     let credentials = Arc::new(CredentialVault::new(
         repository.credential_store(),
         match keyring {
@@ -1173,6 +1264,10 @@ pub async fn run_with(directory: PathBuf, keyring: CredentialKeyring) -> Result<
         capture_problem,
         capture_tracks: None,
         capture_store,
+        queue_store,
+        settings_store,
+        queue,
+        download_limit,
         stored_captures,
         layouts: HashMap::new(),
         last_download_directory: None,
@@ -1680,7 +1775,7 @@ async fn serve_client(
     }
 
     let (mut reader, mut writer) = connection.into_parts();
-    let snapshot = snapshots.borrow().clone();
+    let snapshot = Box::new(snapshots.borrow().clone());
     writer.send(&ServerMessage::Snapshot { snapshot }).await?;
 
     loop {
@@ -1726,7 +1821,7 @@ async fn serve_client(
                 if changed.is_err() {
                     return Ok(());
                 }
-                let snapshot = snapshots.borrow().clone();
+                let snapshot = Box::new(snapshots.borrow().clone());
                 writer.send(&ServerMessage::Snapshot { snapshot }).await?;
             }
         }
@@ -1905,6 +2000,34 @@ fn capture_engine(candidate: &Candidate) -> Result<JobEngine, String> {
         }
         ResourceKind::Unknown => Err("This capture is not something Gunda can download.".into()),
     }
+}
+
+/// The positions that carry out one move, or `None` when `id` is not waiting.
+///
+/// `waiting` is in start order and `last` is the highest stored position.
+fn queue_move(
+    waiting: &[(DownloadId, i64)],
+    last: i64,
+    id: DownloadId,
+    to: QueueMove,
+) -> Option<Vec<(DownloadId, i64)>> {
+    let index = waiting.iter().position(|(waiting, _)| *waiting == id)?;
+    let (_, position) = waiting[index];
+    let swap = |other: usize| {
+        let (neighbour, neighbour_position) = waiting[other];
+        vec![(id, neighbour_position), (neighbour, position)]
+    };
+    let first = index == 0;
+    let last_waiting = index + 1 == waiting.len();
+
+    Some(match to {
+        QueueMove::Top | QueueMove::Up if first => Vec::new(),
+        QueueMove::Down | QueueMove::Bottom if last_waiting => Vec::new(),
+        QueueMove::Top => vec![(id, waiting[0].1.saturating_sub(1))],
+        QueueMove::Up => swap(index - 1),
+        QueueMove::Down => swap(index + 1),
+        QueueMove::Bottom => vec![(id, last.saturating_add(1))],
+    })
 }
 
 /// The qualities a SABR video can be saved in, best first.
@@ -2453,9 +2576,12 @@ mod tests {
     use gunda_capture::StreamFormat;
     use gunda_stream::selection_formats;
 
+    use gunda_core::download::DownloadId;
+    use gunda_ipc::QueueMove;
+
     use super::{
         WindowHosts, content_type_extension, declared_size, filename_extension,
-        preferred_capture_filename, sabr_choices,
+        preferred_capture_filename, queue_move, sabr_choices,
     };
 
     /// A Short streamed over SABR, in two codecs at 1080p and with a second mix of its sound.
@@ -2504,6 +2630,75 @@ mod tests {
             .remove(0)
             .formats()
             .to_vec()
+    }
+
+    fn queued(ids: &[i64]) -> Vec<(DownloadId, i64)> {
+        ids.iter()
+            .map(|id| (DownloadId::new(*id).unwrap(), *id * 10))
+            .collect()
+    }
+
+    #[test]
+    fn a_waiting_download_moves_to_either_end_of_the_queue() {
+        let waiting = queued(&[1, 2, 3]);
+        let second = DownloadId::new(2).unwrap();
+
+        assert_eq!(
+            queue_move(&waiting, 90, second, QueueMove::Top),
+            Some(vec![(second, 9)])
+        );
+        assert_eq!(
+            queue_move(&waiting, 90, second, QueueMove::Bottom),
+            Some(vec![(second, 91)])
+        );
+    }
+
+    #[test]
+    fn a_waiting_download_swaps_places_with_its_neighbour() {
+        let waiting = queued(&[1, 2, 3]);
+        let [first, second, third] = [1, 2, 3].map(|id| DownloadId::new(id).unwrap());
+
+        assert_eq!(
+            queue_move(&waiting, 30, second, QueueMove::Up),
+            Some(vec![(second, 10), (first, 20)])
+        );
+        assert_eq!(
+            queue_move(&waiting, 30, second, QueueMove::Down),
+            Some(vec![(second, 30), (third, 20)])
+        );
+    }
+
+    #[test]
+    fn a_move_past_the_end_of_the_queue_changes_nothing() {
+        let waiting = queued(&[1, 2]);
+        let [first, second] = [1, 2].map(|id| DownloadId::new(id).unwrap());
+
+        assert_eq!(
+            queue_move(&waiting, 20, first, QueueMove::Up),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            queue_move(&waiting, 20, first, QueueMove::Top),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            queue_move(&waiting, 20, second, QueueMove::Down),
+            Some(Vec::new())
+        );
+        assert_eq!(
+            queue_move(&waiting, 20, second, QueueMove::Bottom),
+            Some(Vec::new())
+        );
+    }
+
+    #[test]
+    fn only_a_waiting_download_can_move() {
+        let waiting = queued(&[1, 2]);
+
+        assert_eq!(
+            queue_move(&waiting, 20, DownloadId::new(9).unwrap(), QueueMove::Top),
+            None
+        );
     }
 
     #[test]
