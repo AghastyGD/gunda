@@ -568,7 +568,13 @@ function reportCandidate(
   }
 
   const now = Date.now();
-  const key = `${wholeFile(candidate.url)}\u0000${candidate.filename ?? ''}\u0000${candidate.size_bytes ?? ''}`;
+  // A page that shows known media again reports it, so the capture follows the user.
+  const key = [
+    wholeFile(candidate.url),
+    candidate.filename ?? '',
+    candidate.size_bytes ?? '',
+    candidate.page_url,
+  ].join('\u0000');
   const last = seen.get(key);
   if (last !== undefined && now - last < DEDUP_WINDOW_MS) {
     return;

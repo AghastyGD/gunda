@@ -725,6 +725,26 @@ test('media a page names before loading it gets the page session', async () => {
   ]);
 });
 
+test('known media is reported again from another page', async () => {
+  const { socket, send } = await connected();
+  const url = 'https://video.example.com/master.m3u8';
+
+  for (const page of [
+    'https://x.example/home',
+    'https://x.example/home',
+    'https://x.example/someone/status/1',
+  ]) {
+    await send({ kind: 'candidate', url }, { tab: { id: 3, url: page, title: 'X' }, url: page });
+  }
+  await settle();
+
+  const pages = socket.sent
+    .map((entry) => JSON.parse(entry))
+    .filter((entry) => entry.kind === 'candidate')
+    .map((entry) => entry.page_url);
+  assert.deepEqual(pages, ['https://x.example/home', 'https://x.example/someone/status/1']);
+});
+
 test('pieces of one file are reported once without a size', async () => {
   const { socket, triggerResponse } = await connected();
 

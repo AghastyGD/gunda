@@ -885,7 +885,14 @@ fn page_query_key(url: &Url) -> String {
             .find(|(name, _)| name == "v")
             .map_or_else(String::new, |(_, value)| value.into_owned());
     }
-    if host == "instagram.com" || host.ends_with(".instagram.com") {
+    // X adds share fields such as `s` and `t`, and rewrites them while the post loads.
+    if host == "instagram.com"
+        || host.ends_with(".instagram.com")
+        || host == "x.com"
+        || host.ends_with(".x.com")
+        || host == "twitter.com"
+        || host.ends_with(".twitter.com")
+    {
         return String::new();
     }
     if host == "facebook.com" || host.ends_with(".facebook.com") {
@@ -1299,6 +1306,35 @@ mod tests {
         assert_eq!(found.url().as_str(), playlist);
         assert_eq!(found.page_title(), Some("A dog on a skateboard"));
         assert_eq!(catalog.len(), 1);
+    }
+
+    #[test]
+    fn an_x_post_opened_from_a_share_link_finds_its_capture() {
+        let mut catalog = Catalog::new(16);
+        catalog.record(
+            Report::new(
+                "https://video.twimg.com/amplify_video/1/pl/master.m3u8",
+                None,
+                "https://x.com/someone/status/1?a=abc&s=20",
+                None,
+            )
+            .expect("the playlist is captured"),
+        );
+
+        assert!(
+            page_candidate(
+                catalog.candidates(),
+                &page("https://x.com/someone/status/1?s=20")
+            )
+            .is_some()
+        );
+        assert!(
+            page_candidate(
+                catalog.candidates(),
+                &page("https://x.com/someone/status/2")
+            )
+            .is_none()
+        );
     }
 
     #[test]

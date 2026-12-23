@@ -465,12 +465,16 @@ impl Catalog {
             if !report.headers.is_empty() {
                 existing.headers = report.headers;
             }
+            // A player fetches the same URL on every page that shows the video.
+            existing.page_url = report.page_url;
             // Only extraction names the post, and its title beats the tab's.
             if report.media_key.is_some() {
                 existing.media_key = report.media_key;
                 if report.page_title.is_some() {
                     existing.page_title = report.page_title;
                 }
+            } else if existing.media_key.is_none() && report.page_title.is_some() {
+                existing.page_title = report.page_title;
             }
 
             return Recorded {
@@ -645,7 +649,7 @@ enum Classification {
 ///
 /// Anything that is not a manifest or a segment is a file, media type or not.
 fn classify(url: &Url, content_type: Option<&str>) -> Classification {
-    if reddit_rendition(url) {
+    if reddit_rendition(url) || x_rendition(url) {
         return Classification::Segment;
     }
 
@@ -714,6 +718,29 @@ fn reddit_rendition(url: &Url) -> bool {
         .unwrap_or_default();
 
     !name.starts_with("HLSPlaylist") && !name.starts_with("DASHPlaylist")
+}
+
+/// X serves each track's playlist, init file and segments next to the master
+/// playlist. Track pieces carry a time range, as in `vid/avc1/0/3000/640x360/a.m4s`.
+fn x_rendition(url: &Url) -> bool {
+    if url.host_str() != Some("video.twimg.com") {
+        return false;
+    }
+    let Some(segments) = url.path_segments() else {
+        return false;
+    };
+    let segments = segments.collect::<Vec<_>>();
+    let digits =
+        |segment: &&str| !segment.is_empty() && segment.bytes().all(|b| b.is_ascii_digit());
+
+    segments.iter().enumerate().any(|(index, segment)| {
+        let rest = &segments[index + 1..];
+        match *segment {
+            "pl" => rest.len() > 1,
+            "vid" | "aud" => rest.windows(2).any(|pair| pair.iter().all(digits)),
+            _ => false,
+        }
+    })
 }
 
 fn extension(url: &Url) -> Option<String> {
@@ -1074,6 +1101,58 @@ mod tests {
         )
         .expect("the playlist is captured");
         assert_eq!(playlist.kind, ResourceKind::Hls);
+    }
+
+    #[test]
+    fn x_track_playlists_and_pieces_are_refused_in_favor_of_the_master_playlist() {
+        let video = "https://video.twimg.com/amplify_video/2135081887517249536";
+        for path in [
+            "pl/avc1/1920x814/fkDskUlRLIWg3OIA.m3u8",
+            "pl/mp4a/128000/sVWXTnf6JO6FmexG.m3u8",
+            "vid/avc1/0/0/1920x814/gYjhsnJtjw_cqjez.mp4",
+            "aud/mp4a/0/0/128000/tjiatWdjuvepTREm.mp4",
+        ] {
+            assert_eq!(
+                Report::new(&format!("{video}/{path}"), None, "https://x.com/home", None)
+                    .expect_err("a single track is not a whole video"),
+                Refusal::SegmentStream,
+                "{path}"
+            );
+        }
+
+        let master = Report::new(
+            &format!("{video}/pl/sjkfnFlWzcv2oViW.m3u8?tag=29&v=cfc"),
+            None,
+            "https://x.com/home",
+            None,
+        )
+        .expect("the master playlist is captured");
+        assert_eq!(master.kind, ResourceKind::Hls);
+
+        let file = Report::new(
+            &format!("{video}/vid/avc1/1280x542/Gx5aVWvSMb9cAnGz.mp4"),
+            None,
+            "https://x.com/home",
+            None,
+        )
+        .expect("a progressive file is captured");
+        assert_eq!(file.kind, ResourceKind::File);
+    }
+
+    #[test]
+    fn a_capture_moves_to_the_page_that_showed_it_last() {
+        let mut catalog = Catalog::new(DEFAULT_CAPACITY);
+        let url = "https://cdn.example.com/master.m3u8";
+        catalog
+            .record(Report::new(url, None, "https://x.com/home", Some("Home / X")).expect("valid"));
+        let recorded = catalog.record(
+            Report::new(url, None, "https://x.com/a/status/1", Some("A post / X")).expect("valid"),
+        );
+
+        let candidate = catalog.get(recorded.id).expect("the candidate is kept");
+        assert!(recorded.duplicate);
+        assert_eq!(candidate.page_url().as_str(), "https://x.com/a/status/1");
+        assert_eq!(candidate.page_title(), Some("A post / X"));
     }
 
     #[test]
