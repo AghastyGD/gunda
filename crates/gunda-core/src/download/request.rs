@@ -2,7 +2,7 @@ use std::fmt;
 
 use url::Url;
 
-use super::ExecutionSelection;
+use super::{ExecutionSelection, ResourceKind};
 
 /// Defines how a request header value must be handled.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -83,6 +83,7 @@ pub struct RequestContext {
     headers: Vec<RequestHeader>,
     selection: Option<ExecutionSelection>,
     companion: Option<Url>,
+    expected_kind: Option<ResourceKind>,
 }
 
 impl RequestContext {
@@ -93,6 +94,7 @@ impl RequestContext {
             headers,
             selection: None,
             companion: None,
+            expected_kind: None,
         }
     }
 
@@ -108,6 +110,14 @@ impl RequestContext {
     #[must_use]
     pub fn with_companion(mut self, companion: Url) -> Self {
         self.companion = Some(companion);
+
+        self
+    }
+
+    /// Records the resource kind known before inspection, such as a captured stream.
+    #[must_use]
+    pub const fn with_expected_kind(mut self, kind: ResourceKind) -> Self {
+        self.expected_kind = Some(kind);
 
         self
     }
@@ -133,6 +143,11 @@ impl RequestContext {
     }
 
     #[must_use]
+    pub const fn expected_kind(&self) -> Option<ResourceKind> {
+        self.expected_kind
+    }
+
+    #[must_use]
     pub fn has_sensitive_headers(&self) -> bool {
         self.headers.iter().any(RequestHeader::is_sensitive)
     }
@@ -140,7 +155,9 @@ impl RequestContext {
 
 #[cfg(test)]
 mod tests {
-    use super::{ExecutionSelection, HeaderSensitivity, RequestContext, RequestHeader};
+    use super::{
+        ExecutionSelection, HeaderSensitivity, RequestContext, RequestHeader, ResourceKind,
+    };
     use url::Url;
 
     #[test]
@@ -183,5 +200,16 @@ mod tests {
         .with_selection(selection.clone());
 
         assert_eq!(request.selection(), Some(&selection));
+    }
+
+    #[test]
+    fn request_context_carries_the_expected_resource_kind() {
+        let request = RequestContext::new(
+            Url::parse("https://example.com/video?id=1").expect("URL must be valid"),
+            Vec::new(),
+        )
+        .with_expected_kind(ResourceKind::Hls);
+
+        assert_eq!(request.expected_kind(), Some(ResourceKind::Hls));
     }
 }

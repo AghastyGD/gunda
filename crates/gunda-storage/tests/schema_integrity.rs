@@ -226,6 +226,7 @@ async fn migrations_from_0002_preserve_jobs_and_execution_metadata() {
     assert_eq!(failure.kind(), FailureKind::Network);
     assert_eq!(failure.message(), "connection ended before completion");
     assert!(failure.is_retryable());
+    assert_eq!(job.request().expected_kind(), None);
     repository.close().await;
 
     let pool = connect(&database_path, false).await;
@@ -234,7 +235,7 @@ async fn migrations_from_0002_preserve_jobs_and_execution_metadata() {
             .fetch_all(&pool)
             .await
             .expect("migration bookkeeping must remain readable");
-    assert_eq!(applied_after, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10]);
+    assert_eq!(applied_after, vec![1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11]);
     pool.close().await;
 }
 

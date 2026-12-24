@@ -426,6 +426,89 @@ low.m3u8\n";
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn every_quality_a_player_switched_through_stays_selectable() {
+    let directory = tempdir().unwrap();
+    let low = media_server(vec![(
+        "/master.m3u8",
+        b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=800000,RESOLUTION=640x360\nindex.m3u8\n".to_vec(),
+    )])
+    .await;
+    let high = media_server(vec![(
+        "/master.m3u8",
+        b"#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=4000000,RESOLUTION=1920x1080\nindex.m3u8\n".to_vec(),
+    )])
+    .await;
+    let daemon = tokio::spawn(gundad::run(directory.path().to_path_buf()));
+    let endpoint = wait_for_endpoint(directory.path()).await;
+    let token = load_token(&directory.path().join("gundad-token"))
+        .unwrap()
+        .unwrap();
+    let (mut client, initial) = connect(&endpoint, token.as_str()).await.unwrap();
+    let capture = initial.capture.expect("capture starts with the daemon");
+    let mut extension = TestClient::connect(capture_address(&capture.endpoint), "/capture", None)
+        .await
+        .0;
+    extension
+        .send(&format!(
+            r#"{{"kind":"hello","version":3,"token":"{}","agent":"gundad-test"}}"#,
+            capture.token
+        ))
+        .await;
+    extension.receive().await.unwrap();
+    // The player switches to 1080p and back to 360p.
+    for address in [low, high, low] {
+        extension
+            .send(&format!(
+                r#"{{"kind":"candidate","url":"http://{address}/master.m3u8","content_type":"application/vnd.apple.mpegurl","page_url":"https://example.test/watch","page_title":"A player video"}}"#
+            ))
+            .await;
+        let reply = extension.receive().await.unwrap();
+        assert!(reply.contains(r#""kind":"accepted""#) || reply.contains(r#""kind":"duplicate""#));
+    }
+    wait_for_capture(&mut client).await;
+
+    extension
+        .send(r#"{"kind":"list_formats","page_url":"https://example.test/watch"}"#)
+        .await;
+    let listed: serde_json::Value =
+        serde_json::from_str(&extension.receive().await.unwrap()).unwrap();
+    let formats = listed["formats"].as_array().expect("formats are listed");
+    let labels: Vec<&str> = formats
+        .iter()
+        .filter_map(|format| format["label"].as_str())
+        .collect();
+
+    assert_eq!(formats.len(), 2);
+    assert!(labels[0].contains("1920x1080"));
+    assert!(labels[1].contains("640x360"));
+
+    let other = formats
+        .iter()
+        .filter_map(|format| format["format"].as_str())
+        .find(|format| format.starts_with("capture:"))
+        .expect("the other playlist is offered through its capture");
+    let download = serde_json::json!({
+        "kind": "download_page",
+        "page_url": "https://example.test/watch",
+        "capture_id": listed["capture_id"],
+        "format": other,
+        "directory": directory.path().to_string_lossy(),
+    });
+    extension.send(&download.to_string()).await;
+    assert!(
+        extension
+            .receive()
+            .await
+            .unwrap()
+            .contains(r#""kind":"download_queued""#)
+    );
+    let queued = wait_for(&mut client, |snapshot| !snapshot.jobs.is_empty()).await;
+
+    assert_eq!(queued.jobs[0].source, format!("http://{low}"));
+    daemon.abort();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn daemon_downloads_a_selected_progressive_source_variant() {
     let directory = tempdir().unwrap();
     let (address, server) = file_server(b"high quality video").await;

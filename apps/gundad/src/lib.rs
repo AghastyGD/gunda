@@ -7,6 +7,7 @@ use std::collections::{BTreeMap, HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::fmt;
 use std::io;
+use std::iter;
 use std::net::{Ipv4Addr, SocketAddr};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -55,6 +56,7 @@ const MAX_DOWNLOAD_LIMIT: u8 = 10;
 const GREETING_DEADLINE: Duration = Duration::from_secs(10);
 const CAPTURE_PORT: u16 = 48_123;
 const MAX_PAIRED_CAPTURES: usize = 16;
+const MAX_PAGE_STREAMS: usize = 8;
 const MAX_KNOWN_LAYOUTS: usize = 512;
 const LAYOUT_DEADLINE: Duration = Duration::from_secs(8);
 // Picture and sound of one playback are requested close together.
@@ -156,6 +158,42 @@ enum JobEngine {
     Stream,
 }
 
+/// Why a captured resource could not become a download.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum CaptureStartError {
+    CaptureOff,
+    CaptureGone,
+    FormatGone,
+    Unsupported,
+    InvalidFolder,
+    NoSession,
+    NotSaved,
+}
+
+impl CaptureStartError {
+    const fn refusal(self) -> Refusal {
+        match self {
+            Self::CaptureOff | Self::NotSaved => Refusal::CaptureUnavailable,
+            Self::CaptureGone | Self::FormatGone => Refusal::NoCapture,
+            Self::Unsupported => Refusal::UnsupportedMedia,
+            Self::InvalidFolder => Refusal::InvalidDestination,
+            Self::NoSession => Refusal::NoPlaybackSession,
+        }
+    }
+
+    const fn message(self) -> &'static str {
+        match self {
+            Self::CaptureOff => "Browser capture is not available.",
+            Self::CaptureGone => "That capture is no longer in the list.",
+            Self::FormatGone => "That format is no longer available.",
+            Self::Unsupported => "Gunda can't download this video.",
+            Self::InvalidFolder => "The download folder is invalid.",
+            Self::NoSession => "Play the video in your browser, then try again.",
+            Self::NotSaved => "Could not save the new download.",
+        }
+    }
+}
+
 enum WorkerEvent {
     Changed,
     Notice(String),
@@ -231,7 +269,6 @@ struct Daemon {
     engines: Arc<Engines>,
     credentials: Arc<CredentialVault>,
     active_jobs: BTreeMap<DownloadId, DownloadCancellation>,
-    pending_engines: BTreeMap<DownloadId, JobEngine>,
     pending_outputs: BTreeMap<DownloadId, ExecutionOutput>,
     worker_tx: mpsc::UnboundedSender<WorkerEvent>,
     capture: Option<CaptureHandle>,
@@ -292,7 +329,8 @@ impl Daemon {
             } => self
                 .download_capture(id, directory, track)
                 .await
-                .map(|_| ()),
+                .map(|_| ())
+                .map_err(|error| error.message().to_owned()),
             Command::DismissCapture { id } => self.dismiss_capture(id).await,
             Command::ClearCaptures => self.clear_captures().await,
             Command::HostWindow { .. } => {
@@ -326,29 +364,28 @@ impl Daemon {
             },
             None => DownloadOrigin::Desktop,
         };
-        let job_engine = match engine.as_deref() {
-            Some("stream") => JobEngine::Stream,
-            Some("http") => JobEngine::Http,
-            None => engine_for(&url, None),
+        let expected_kind = match engine.as_deref() {
+            Some("stream") => Some(url_stream_kind(&url).unwrap_or(ResourceKind::Hls)),
+            Some("http") => Some(ResourceKind::File),
+            None => None,
             Some(_) => return Err("Unknown download engine.".into()),
         };
         let mut request = RequestContext::new(url, Vec::new());
         if let Some(selection) = selection {
             request = request.with_selection(selection);
         }
+        if let Some(kind) = expected_kind {
+            request = request.with_expected_kind(kind);
+        }
 
-        let id = self
-            .manager
+        self.manager
             .create(NewDownload::new(
                 request,
                 DownloadDestination::new(directory, preferred_filename, FileConflictPolicy::Rename),
                 origin,
             ))
             .await
-            .map_err(|_| "Could not save the new download.")?
-            .download_id();
-
-        self.pending_engines.insert(id, job_engine);
+            .map_err(|_| "Could not save the new download.")?;
         Ok(())
     }
 
@@ -392,7 +429,6 @@ impl Daemon {
             .await
             .map(|_| ())
             .map_err(|_| "This download cannot be resumed.".to_string())?;
-        self.pending_engines.insert(id, engine);
         Ok(())
     }
 
@@ -401,13 +437,11 @@ impl Daemon {
             return Err("This download is already running.".into());
         }
 
-        let engine = self.engine_of(id);
         self.manager
             .retry(id)
             .await
             .map(|_| ())
             .map_err(|_| "This download cannot be retried.".to_string())?;
-        self.pending_engines.insert(id, engine);
         Ok(())
     }
 
@@ -447,7 +481,6 @@ impl Daemon {
             .await
             .map(|_| ())
             .map_err(|_| "This download could not be restarted.".to_string())?;
-        self.pending_engines.insert(id, engine);
         Ok(())
     }
 
@@ -480,7 +513,9 @@ impl Daemon {
     }
 
     fn inspect_capture(&mut self, id: CandidateId) -> Result<(), String> {
-        let captured = self.captured(id)?;
+        let captured = self
+            .captured(id)
+            .map_err(|error| error.message().to_owned())?;
         self.inspection_sequence = self.inspection_sequence.saturating_add(1);
         let sequence = self.inspection_sequence;
         self.capture_tracks = None;
@@ -557,7 +592,7 @@ impl Daemon {
         id: CandidateId,
         directory: NativePath,
         track: Option<CaptureTrackChoice>,
-    ) -> Result<DownloadId, String> {
+    ) -> Result<DownloadId, CaptureStartError> {
         if track.is_none()
             && let Ok(candidate) = self.capture_candidate(id)
             && let Some(pair) = self
@@ -572,16 +607,16 @@ impl Daemon {
         let captured = self.captured(id)?;
         let directory = directory
             .to_path()
-            .map_err(|_| "Invalid destination folder.")?;
+            .map_err(|_| CaptureStartError::InvalidFolder)?;
         let remembered_directory = directory.clone();
         let (url, track_filename, selection) = match track {
             Some(track) => {
-                let url = validate_url(&track.url)?;
+                let url = validate_url(&track.url).map_err(|_| CaptureStartError::Unsupported)?;
                 let selection = track
                     .selection
                     .map(ExecutionSelection::new)
                     .transpose()
-                    .map_err(|_| "Invalid stream selection.")?;
+                    .map_err(|_| CaptureStartError::FormatGone)?;
                 (url, track.filename, selection)
             }
             None => (captured.url.clone(), None, None),
@@ -606,7 +641,7 @@ impl Daemon {
         let (credentials, public) = if streamed {
             let session = self
                 .session_for(&captured.formats)
-                .ok_or_else(|| "Play the video in your browser, then try again.".to_string())?;
+                .ok_or(CaptureStartError::NoSession)?;
             let public = captured
                 .headers
                 .into_iter()
@@ -621,7 +656,7 @@ impl Daemon {
         } else {
             (Vec::new(), Vec::new())
         };
-        let mut request = RequestContext::new(url, public);
+        let mut request = RequestContext::new(url, public).with_expected_kind(captured.kind);
         if let Some(selection) = selection {
             request = request.with_selection(selection);
         }
@@ -634,15 +669,79 @@ impl Daemon {
                 captured.origin,
             ))
             .await
-            .map_err(|_| "Could not save the new download.")?
+            .map_err(|_| CaptureStartError::NotSaved)?
             .download_id();
 
         self.credentials.keep(id, credentials).await;
-        self.pending_engines.insert(id, captured.engine);
         self.last_download_directory = Some(remembered_directory);
         self.capture_tracks = None;
         self.inspection_sequence = self.inspection_sequence.saturating_add(1);
         Ok(id)
+    }
+
+    // The extension shows these failures in its own window.
+    async fn download_requested(
+        &mut self,
+        candidate: &Candidate,
+        format: Option<&str>,
+        directory: Option<String>,
+        filename: Option<String>,
+    ) -> Result<u64, CaptureStartError> {
+        let directory = directory
+            .filter(|directory| !directory.trim().is_empty())
+            .map(PathBuf::from)
+            .or_else(|| self.last_download_directory.clone())
+            .or_else(default_download_directory)
+            .ok_or(CaptureStartError::InvalidFolder)?;
+        let directory =
+            NativePath::from_path(&directory).map_err(|_| CaptureStartError::InvalidFolder)?;
+        let sibling;
+        let (candidate, format) = match format.and_then(|format| format.strip_prefix("capture:")) {
+            Some(rest) => {
+                let (id, format) = rest.split_once(':').ok_or(CaptureStartError::FormatGone)?;
+                let id = id.parse().map_err(|_| CaptureStartError::FormatGone)?;
+                sibling = self
+                    .capture_candidate(id)
+                    .map_err(|_| CaptureStartError::FormatGone)?;
+                if sibling.page_url() != candidate.page_url() || !page_stream(&sibling) {
+                    return Err(CaptureStartError::FormatGone);
+                }
+                (&sibling, Some(format))
+            }
+            None => (candidate, format),
+        };
+        if let Some(ids) = format.and_then(|format| format.strip_prefix("tracks:")) {
+            let id = self
+                .download_tracks(candidate, ids, directory, filename)
+                .await?;
+            return download_id_value(id).ok_or(CaptureStartError::NotSaved);
+        }
+        let choice = capture_choice(candidate, format, filename)?;
+        let selected_url = choice
+            .as_ref()
+            .and_then(|choice| Url::parse(&choice.url).ok())
+            .unwrap_or_else(|| candidate.url().clone());
+        let selected = choice
+            .as_ref()
+            .and_then(|choice| choice.selection.as_deref());
+        let already_active = self.manager.jobs().into_iter().find_map(|job| {
+            (job.request().url() == &selected_url
+                && job.request().selection().map(ExecutionSelection::as_str) == selected
+                && matches!(
+                    job.state(),
+                    DownloadState::Queued | DownloadState::Downloading
+                ))
+            .then(|| download_id_value(job.id()))
+            .flatten()
+        });
+        if let Some(id) = already_active {
+            return Ok(id);
+        }
+
+        let id = self
+            .download_capture(candidate.id(), directory, choice)
+            .await?;
+        download_id_value(id).ok_or(CaptureStartError::NotSaved)
     }
 
     async fn dismiss_capture(&mut self, id: CandidateId) -> Result<(), String> {
@@ -783,21 +882,24 @@ impl Daemon {
         ids: &str,
         directory: NativePath,
         filename: Option<String>,
-    ) -> Result<DownloadId, String> {
-        let invalid = || "That format is no longer available.".to_string();
+    ) -> Result<DownloadId, CaptureStartError> {
         let (video, audio) = ids
             .split_once(':')
             .and_then(|(video, audio)| Some((video.parse().ok()?, audio.parse().ok()?)))
-            .ok_or_else(invalid)?;
+            .ok_or(CaptureStartError::FormatGone)?;
         let pair = TrackPair {
-            video: self.capture_candidate(video)?,
-            audio: self.capture_candidate(audio)?,
+            video: self
+                .capture_candidate(video)
+                .map_err(|_| CaptureStartError::FormatGone)?,
+            audio: self
+                .capture_candidate(audio)
+                .map_err(|_| CaptureStartError::FormatGone)?,
             size: None,
         };
         let same_page =
             |other: &Candidate| other.page_url() == candidate.page_url() && single_file(other);
         if !same_page(&pair.video) || !same_page(&pair.audio) {
-            return Err(invalid());
+            return Err(CaptureStartError::FormatGone);
         }
 
         self.download_pair(pair, directory, filename).await
@@ -808,7 +910,7 @@ impl Daemon {
         pair: TrackPair,
         directory: NativePath,
         filename: Option<String>,
-    ) -> Result<DownloadId, String> {
+    ) -> Result<DownloadId, CaptureStartError> {
         let active = self.manager.jobs().into_iter().find(|job| {
             job.request().url() == pair.video.url()
                 && job.request().companion() == Some(pair.audio.url())
@@ -822,7 +924,7 @@ impl Daemon {
         }
         let directory = directory
             .to_path()
-            .map_err(|_| "Invalid destination folder.")?;
+            .map_err(|_| CaptureStartError::InvalidFolder)?;
         let filename = filename.or_else(|| {
             preferred_capture_filename(pair.video.filename(), pair.video.page_title(), Some("mp4"))
         });
@@ -844,25 +946,32 @@ impl Daemon {
                 pair.video.origin(),
             ))
             .await
-            .map_err(|_| "Could not save the new download.")?
+            .map_err(|_| CaptureStartError::NotSaved)?
             .download_id();
 
         self.credentials.keep(id, credentials).await;
-        self.pending_engines.insert(id, JobEngine::Stream);
         self.last_download_directory = Some(directory);
         self.capture_tracks = None;
         self.inspection_sequence = self.inspection_sequence.saturating_add(1);
         Ok(id)
     }
 
-    fn captured(&self, id: CandidateId) -> Result<Captured, String> {
-        let candidate = self.capture_candidate(id)?;
-        let engine = capture_engine(&candidate)?;
+    fn captured(&self, id: CandidateId) -> Result<Captured, CaptureStartError> {
+        let candidate = self
+            .capture
+            .as_ref()
+            .ok_or(CaptureStartError::CaptureOff)?
+            .view()
+            .get(id)
+            .cloned()
+            .ok_or(CaptureStartError::CaptureGone)?;
+        if candidate.kind() == ResourceKind::Unknown && candidate.stream_formats().is_empty() {
+            return Err(CaptureStartError::Unsupported);
+        }
 
         Ok(Captured {
             url: candidate.url().clone(),
             origin: candidate.origin(),
-            engine,
             kind: candidate.kind(),
             content_type: candidate.content_type().map(str::to_owned),
             page_title: candidate.page_title().map(str::to_owned),
@@ -920,8 +1029,7 @@ impl Daemon {
     fn engine_of(&self, id: DownloadId) -> JobEngine {
         self.manager
             .job(id)
-            .map(|job| job_engine(&job))
-            .unwrap_or(JobEngine::Http)
+            .map_or(JobEngine::Http, |job| job_engine(&job))
     }
 
     /// Waiting downloads in the order they start.
@@ -985,10 +1093,7 @@ impl Daemon {
             let Some(job) = self.manager.job(id) else {
                 continue;
             };
-            let engine = self
-                .pending_engines
-                .remove(&id)
-                .unwrap_or_else(|| job_engine(&job));
+            let engine = job_engine(&job);
             let cancellation = DownloadCancellation::new();
             self.active_jobs.insert(id, cancellation.clone());
 
@@ -1257,7 +1362,6 @@ pub async fn run_with(directory: PathBuf, keyring: CredentialKeyring) -> Result<
         engines,
         credentials,
         active_jobs: BTreeMap::new(),
-        pending_engines: BTreeMap::new(),
         pending_outputs: BTreeMap::new(),
         worker_tx,
         capture,
@@ -1400,80 +1504,10 @@ impl Daemon {
                 filename,
                 reply,
             }) => {
-                let Some(directory) = directory
-                    .filter(|directory| !directory.trim().is_empty())
-                    .map(PathBuf::from)
-                    .or_else(|| self.last_download_directory.clone())
-                    .or_else(default_download_directory)
-                else {
-                    self.notice =
-                        Some("Choose a download folder before downloading a captured file.".into());
-                    let _ = reply.send(Err(Refusal::CaptureUnavailable));
-                    return;
-                };
-                let Ok(directory) = NativePath::from_path(&directory) else {
-                    self.notice = Some("The download folder is invalid.".into());
-                    let _ = reply.send(Err(Refusal::CaptureUnavailable));
-                    return;
-                };
-                if let Some(ids) = format
-                    .as_deref()
-                    .and_then(|format| format.strip_prefix("tracks:"))
-                {
-                    let result = match self
-                        .download_tracks(&candidate, ids, directory, filename)
-                        .await
-                    {
-                        Ok(id) => download_id_value(id).ok_or(Refusal::CaptureUnavailable),
-                        Err(message) => {
-                            self.notice = Some(message);
-                            Err(Refusal::CaptureUnavailable)
-                        }
-                    };
-                    let _ = reply.send(result);
-                    return;
-                }
-                let choice = capture_choice(&candidate, format.as_deref(), filename);
-                let result = match choice {
-                    Ok(choice) => {
-                        let selected_url = choice
-                            .as_ref()
-                            .and_then(|choice| Url::parse(&choice.url).ok())
-                            .unwrap_or_else(|| candidate.url().clone());
-                        let selected = choice
-                            .as_ref()
-                            .and_then(|choice| choice.selection.as_deref());
-                        let already_active = self.manager.jobs().into_iter().find_map(|job| {
-                            (job.request().url() == &selected_url
-                                && job.request().selection().map(ExecutionSelection::as_str)
-                                    == selected
-                                && matches!(
-                                    job.state(),
-                                    DownloadState::Queued | DownloadState::Downloading
-                                ))
-                            .then(|| download_id_value(job.id()))
-                            .flatten()
-                        });
-                        if let Some(id) = already_active {
-                            Ok(id)
-                        } else {
-                            match self
-                                .download_capture(candidate.id(), directory, choice)
-                                .await
-                            {
-                                Ok(id) => download_id_value(id).ok_or(Refusal::CaptureUnavailable),
-                                Err(message) => {
-                                    self.notice = Some(message);
-                                    Err(Refusal::CaptureUnavailable)
-                                }
-                            }
-                        }
-                    }
-                    Err(message) => {
-                        self.notice = Some(message);
-                        Err(Refusal::CaptureUnavailable)
-                    }
-                };
+                let result = self
+                    .download_requested(&candidate, format.as_deref(), directory, filename)
+                    .await
+                    .map_err(CaptureStartError::refusal);
                 let _ = reply.send(result);
             }
             Ok(CaptureEvent::PlaybackSession { url, body }) => {
@@ -1556,43 +1590,8 @@ impl Daemon {
                     }
                 })
                 .collect()
-        } else if matches!(candidate.kind(), ResourceKind::Hls | ResourceKind::Dash) {
-            let request = RequestContext::new(
-                candidate.url().clone(),
-                candidate.request_headers().to_vec(),
-            );
-            let presentation = self
-                .engines
-                .stream
-                .inspect(&request)
-                .await
-                .map_err(|_| Refusal::CaptureUnavailable)?;
-            presentation
-                .tracks()
-                .iter()
-                .enumerate()
-                .map(|(index, track)| {
-                    let size = declared_track_size(candidate, track);
-                    let mut details = vec![track_kind_name(track.kind()).to_owned()];
-                    if let Some(bytes) = size.or_else(|| track.size().bytes()) {
-                        details.push(format_size(bytes));
-                    }
-                    MediaFormat {
-                        label: track.label().to_owned(),
-                        group: track.group().map(str::to_owned),
-                        details: details.join(" · "),
-                        format: track.selection().map_or_else(
-                            || format!("track:{index}"),
-                            |selection| {
-                                format!(
-                                    "selection:{}",
-                                    selection_with_size(selection.as_str(), size)
-                                )
-                            },
-                        ),
-                    }
-                })
-                .collect()
+        } else if page_stream(candidate) {
+            self.page_stream_formats(candidate).await?
         } else {
             let mut details = capture_type_name(candidate).to_owned();
             if let Some(bytes) = candidate.size_bytes().or_else(|| {
@@ -1637,6 +1636,92 @@ impl Daemon {
                 ),
             })
         }
+    }
+
+    // Players that switch quality load a separate playlist for each one.
+    async fn page_stream_formats(
+        &self,
+        candidate: &Candidate,
+    ) -> Result<Vec<MediaFormat>, Refusal> {
+        let siblings: Vec<Candidate> = self.capture.as_ref().map_or_else(Vec::new, |capture| {
+            capture
+                .view()
+                .candidates()
+                .iter()
+                .filter(|other| {
+                    other.id() != candidate.id()
+                        && other.page_url() == candidate.page_url()
+                        && page_stream(other)
+                })
+                .take(MAX_PAGE_STREAMS - 1)
+                .cloned()
+                .collect()
+        });
+
+        let mut formats = Vec::new();
+        let mut urls = HashSet::new();
+        let mut labels = HashSet::new();
+        let mut merged = false;
+        for (position, source) in iter::once(candidate).chain(&siblings).enumerate() {
+            let sibling = position > 0;
+            let request =
+                RequestContext::new(source.url().clone(), source.request_headers().to_vec());
+            let presentation = match self.engines.stream.inspect(&request).await {
+                Ok(presentation) => presentation,
+                // An older playlist may have expired while the chosen one still plays.
+                Err(_) if sibling => continue,
+                Err(_) => return Err(Refusal::CaptureUnavailable),
+            };
+            for (index, track) in presentation.tracks().iter().enumerate() {
+                // A media playlist names no quality of its own.
+                if sibling && track.kind() == TrackKind::Video && track.resolution().is_none() {
+                    continue;
+                }
+                let label = (
+                    track_kind_name(track.kind()),
+                    track.label().to_owned(),
+                    track.group().map(str::to_owned),
+                );
+                if !urls.insert(track.url().clone()) || !labels.insert(label) {
+                    continue;
+                }
+                let size = declared_track_size(source, track);
+                let mut details = vec![track_kind_name(track.kind()).to_owned()];
+                if let Some(bytes) = size.or_else(|| track.size().bytes()) {
+                    details.push(format_size(bytes));
+                }
+                let format = track.selection().map_or_else(
+                    || format!("track:{index}"),
+                    |selection| {
+                        format!(
+                            "selection:{}",
+                            selection_with_size(selection.as_str(), size)
+                        )
+                    },
+                );
+                merged |= sibling;
+                formats.push((
+                    track.resolution(),
+                    MediaFormat {
+                        label: track.label().to_owned(),
+                        group: track.group().map(str::to_owned),
+                        details: details.join(" · "),
+                        format: if sibling {
+                            format!("capture:{}:{format}", source.id())
+                        } else {
+                            format
+                        },
+                    },
+                ));
+            }
+        }
+
+        if merged {
+            formats.sort_by_key(|(resolution, _)| {
+                Reverse(resolution.map(|(width, height)| width.min(height)))
+            });
+        }
+        Ok(formats.into_iter().map(|(_, format)| format).collect())
     }
 
     async fn store_captures(&mut self) {
@@ -1876,7 +1961,6 @@ async fn execute_job<E: DownloadExecutor>(
 struct Captured {
     url: Url,
     origin: DownloadOrigin,
-    engine: JobEngine,
     kind: ResourceKind,
     content_type: Option<String>,
     page_title: Option<String>,
@@ -1982,23 +2066,6 @@ fn content_type_extension(content_type: &str) -> Option<&'static str> {
         "image/webp" => Some("webp"),
         "image/svg+xml" => Some("svg"),
         _ => None,
-    }
-}
-
-fn capture_engine(candidate: &Candidate) -> Result<JobEngine, String> {
-    if !candidate.stream_formats().is_empty() {
-        return Ok(JobEngine::Stream);
-    }
-    match candidate.kind() {
-        ResourceKind::File => Ok(JobEngine::Http),
-        ResourceKind::Hls | ResourceKind::Dash => {
-            if path_names_stream(candidate.url()) {
-                Ok(JobEngine::Stream)
-            } else {
-                Err("This capture is a segmented stream whose URL does not name its format.".into())
-            }
-        }
-        ResourceKind::Unknown => Err("This capture is not something Gunda can download.".into()),
     }
 }
 
@@ -2110,6 +2177,11 @@ fn single_file(candidate: &Candidate) -> bool {
     candidate.kind() == ResourceKind::File && candidate.variants().is_empty()
 }
 
+fn page_stream(candidate: &Candidate) -> bool {
+    matches!(candidate.kind(), ResourceKind::Hls | ResourceKind::Dash)
+        && candidate.stream_formats().is_empty()
+}
+
 async fn read_layout(
     client: &HttpClient,
     request: &RequestContext,
@@ -2215,7 +2287,7 @@ fn capture_choice(
     candidate: &Candidate,
     format: Option<&str>,
     filename: Option<String>,
-) -> Result<Option<CaptureTrackChoice>, String> {
+) -> Result<Option<CaptureTrackChoice>, CaptureStartError> {
     let Some(format) = format.filter(|format| !format.is_empty() && *format != "best") else {
         return Ok(filename.map(|filename| CaptureTrackChoice {
             url: candidate.url().as_str().to_owned(),
@@ -2227,11 +2299,11 @@ fn capture_choice(
     if let Some(index) = format.strip_prefix("variant:") {
         let index = index
             .parse::<usize>()
-            .map_err(|_| "That capture format is invalid.".to_string())?;
+            .map_err(|_| CaptureStartError::FormatGone)?;
         let variant = candidate
             .variants()
             .get(index)
-            .ok_or_else(|| "That capture format is no longer available.".to_string())?;
+            .ok_or(CaptureStartError::FormatGone)?;
 
         return Ok(Some(CaptureTrackChoice {
             url: variant.url().as_str().to_owned(),
@@ -2256,7 +2328,7 @@ fn capture_choice(
         }));
     }
 
-    Err("That capture format is invalid.".into())
+    Err(CaptureStartError::FormatGone)
 }
 
 fn suggested_capture_extension(candidate: &Candidate) -> String {
@@ -2485,6 +2557,7 @@ fn validate_url(value: &str) -> Result<Url, String> {
 }
 
 // Two files muxed into one, and SABR sessions, only run in the stream engine.
+// Otherwise inspection records the actual kind, which a restart clears again.
 fn job_engine(job: &DownloadJob) -> JobEngine {
     if job.request().companion().is_some()
         || job
@@ -2495,24 +2568,27 @@ fn job_engine(job: &DownloadJob) -> JobEngine {
     {
         return JobEngine::Stream;
     }
-    engine_for(
-        job.request().url(),
-        job.resource().map(ResourceDescriptor::kind),
-    )
-}
+    let kind = job
+        .resource()
+        .map(ResourceDescriptor::kind)
+        .or_else(|| job.request().expected_kind())
+        .or_else(|| url_stream_kind(job.request().url()));
 
-fn engine_for(url: &Url, resource: Option<ResourceKind>) -> JobEngine {
-    match resource {
+    match kind {
         Some(ResourceKind::Hls | ResourceKind::Dash) => JobEngine::Stream,
-        Some(_) => JobEngine::Http,
-        None if path_names_stream(url) => JobEngine::Stream,
-        None => JobEngine::Http,
+        _ => JobEngine::Http,
     }
 }
 
-fn path_names_stream(url: &Url) -> bool {
+fn url_stream_kind(url: &Url) -> Option<ResourceKind> {
     let path = url.path().to_ascii_lowercase();
-    path.ends_with(".m3u8") || path.ends_with(".mpd")
+    if path.ends_with(".m3u8") {
+        Some(ResourceKind::Hls)
+    } else if path.ends_with(".mpd") {
+        Some(ResourceKind::Dash)
+    } else {
+        None
+    }
 }
 
 fn job_name(job: &DownloadJob) -> String {
@@ -2567,21 +2643,23 @@ fn failure_kind_name(kind: FailureKind) -> &'static str {
 
 #[cfg(test)]
 mod tests {
-    use gunda_capture::{MediaVariant, extract};
-    use gunda_stream::TrackKind;
+    use std::path::PathBuf;
+
+    use gunda_capture::{MediaVariant, Refusal, StreamFormat, extract};
+    use gunda_core::download::{
+        DownloadDestination, DownloadId, DownloadJob, DownloadOrigin, DownloadState,
+        FileConflictPolicy, NewDownload, RequestContext, ResourceDescriptor, ResourceKind,
+    };
+    use gunda_ipc::QueueMove;
+    use gunda_stream::{TrackKind, selection_formats};
     use serde_json::json;
+    use time::OffsetDateTime;
     use tokio::sync::mpsc;
     use url::Url;
 
-    use gunda_capture::StreamFormat;
-    use gunda_stream::selection_formats;
-
-    use gunda_core::download::DownloadId;
-    use gunda_ipc::QueueMove;
-
     use super::{
-        WindowHosts, content_type_extension, declared_size, filename_extension,
-        preferred_capture_filename, queue_move, sabr_choices,
+        CaptureStartError, JobEngine, WindowHosts, content_type_extension, declared_size,
+        filename_extension, job_engine, preferred_capture_filename, queue_move, sabr_choices,
     };
 
     /// A Short streamed over SABR, in two codecs at 1080p and with a second mix of its sound.
@@ -2721,6 +2799,26 @@ mod tests {
             .collect();
 
         assert!(sabr_choices(&formats).is_empty());
+    }
+
+    fn job(url: &str, expected: Option<ResourceKind>) -> DownloadJob {
+        let mut request = RequestContext::new(Url::parse(url).unwrap(), Vec::new());
+        if let Some(kind) = expected {
+            request = request.with_expected_kind(kind);
+        }
+        DownloadJob::new(
+            DownloadId::new(1).unwrap(),
+            NewDownload::new(
+                request,
+                DownloadDestination::new(
+                    PathBuf::from("downloads"),
+                    None,
+                    FileConflictPolicy::Rename,
+                ),
+                DownloadOrigin::Desktop,
+            ),
+            OffsetDateTime::UNIX_EPOCH,
+        )
     }
 
     /// YouTube lists one resolution in several codecs, each with its own size.
@@ -2878,5 +2976,63 @@ mod tests {
             Some("download.pdf")
         );
         assert_eq!(filename_extension("report.pdf").as_deref(), Some("pdf"));
+    }
+
+    #[test]
+    fn a_captured_stream_uses_the_stream_engine_without_a_manifest_extension() {
+        let job = job("https://vd.example/video?sig=1", Some(ResourceKind::Hls));
+
+        assert_eq!(job_engine(&job), JobEngine::Stream);
+    }
+
+    #[test]
+    fn a_stream_job_keeps_its_engine_after_a_restart_clears_inspection() {
+        let mut job = job("https://vd.example/video?sig=1", Some(ResourceKind::Dash));
+        job.set_resource(
+            ResourceDescriptor::new(ResourceKind::Dash, None, None),
+            OffsetDateTime::UNIX_EPOCH,
+        );
+        job.transition_to(DownloadState::Cancelled, OffsetDateTime::UNIX_EPOCH)
+            .unwrap();
+        job.restart(OffsetDateTime::UNIX_EPOCH).unwrap();
+
+        assert!(job.resource().is_none());
+        assert_eq!(job_engine(&job), JobEngine::Stream);
+    }
+
+    #[test]
+    fn an_unmarked_job_is_chosen_from_its_url() {
+        assert_eq!(
+            job_engine(&job("https://cdn.example/live/index.m3u8", None)),
+            JobEngine::Stream
+        );
+        assert_eq!(
+            job_engine(&job("https://cdn.example/files/archive.zip", None)),
+            JobEngine::Http
+        );
+        assert_eq!(
+            job_engine(&job(
+                "https://cdn.example/raw/index.m3u8",
+                Some(ResourceKind::File)
+            )),
+            JobEngine::Http
+        );
+    }
+
+    #[test]
+    fn capture_start_failures_reach_the_extension_as_specific_reasons() {
+        assert_eq!(CaptureStartError::FormatGone.refusal(), Refusal::NoCapture);
+        assert_eq!(
+            CaptureStartError::Unsupported.refusal(),
+            Refusal::UnsupportedMedia
+        );
+        assert_eq!(
+            CaptureStartError::InvalidFolder.refusal(),
+            Refusal::InvalidDestination
+        );
+        assert_eq!(
+            CaptureStartError::NoSession.refusal(),
+            Refusal::NoPlaybackSession
+        );
     }
 }

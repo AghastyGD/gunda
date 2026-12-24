@@ -94,6 +94,10 @@ pub enum Refusal {
     NoDownload,
     /// The daemon is not ready to accept the requested download.
     CaptureUnavailable,
+    /// The download folder is missing or cannot be used.
+    InvalidDestination,
+    /// The video needs a recent player request from the browser.
+    NoPlaybackSession,
     /// The extension speaks a protocol this build does not.
     UnsupportedVersion,
 }
@@ -108,6 +112,8 @@ impl fmt::Display for Refusal {
             Self::NoCapture => "the page has no captured media",
             Self::NoDownload => "the download does not exist",
             Self::CaptureUnavailable => "the capture service is unavailable",
+            Self::InvalidDestination => "the download folder cannot be used",
+            Self::NoPlaybackSession => "the video has no recent player session",
             Self::UnsupportedVersion => "the extension speaks a newer protocol",
         };
 

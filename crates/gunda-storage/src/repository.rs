@@ -181,7 +181,8 @@ impl DownloadRepository for SqliteDownloadRepository {
                 last_failure_message,
                 last_failure_retryable,
                 execution_selection,
-                companion_url
+                companion_url,
+                expected_resource_kind
             FROM downloads
             WHERE id = $1
             "#,
@@ -248,7 +249,8 @@ impl DownloadRepository for SqliteDownloadRepository {
                 last_failure_message,
                 last_failure_retryable,
                 execution_selection,
-                companion_url
+                companion_url,
+                expected_resource_kind
             FROM downloads
             ORDER BY id
             "#,
@@ -428,6 +430,7 @@ struct StoredDownload {
     last_failure_retryable: Option<i64>,
     execution_selection: Option<String>,
     companion_url: Option<String>,
+    expected_resource_kind: Option<String>,
 }
 
 impl StoredDownload {
@@ -456,6 +459,7 @@ impl StoredDownload {
                 last_failure_retryable: row.try_get("last_failure_retryable")?,
                 execution_selection: row.try_get("execution_selection")?,
                 companion_url: row.try_get("companion_url")?,
+                expected_resource_kind: row.try_get("expected_resource_kind")?,
             })
         };
 
@@ -489,6 +493,11 @@ impl StoredDownload {
             .map(Url::parse)
             .transpose()
             .map_err(|_| invalid_data("stored companion URL is invalid"))?;
+        let expected_kind = self
+            .expected_resource_kind
+            .as_deref()
+            .map(decode_resource_kind)
+            .transpose()?;
 
         let mut request = RequestContext::new(url, headers);
         if let Some(selection) = selection {
@@ -496,6 +505,9 @@ impl StoredDownload {
         }
         if let Some(companion) = companion {
             request = request.with_companion(companion);
+        }
+        if let Some(kind) = expected_kind {
+            request = request.with_expected_kind(kind);
         }
 
         Ok(NewDownload::new(
@@ -661,6 +673,15 @@ async fn insert_download(
             .execute(&mut **transaction)
             .await
             .map_err(|_| internal_error("could not store the companion URL"))?;
+    }
+
+    if let Some(kind) = download.request().expected_kind() {
+        sqlx::query("UPDATE downloads SET expected_resource_kind = $1 WHERE id = $2")
+            .bind(encode_resource_kind(kind))
+            .bind(id.value())
+            .execute(&mut **transaction)
+            .await
+            .map_err(|_| internal_error("could not store the expected resource kind"))?;
     }
 
     Ok(id)
@@ -1128,6 +1149,50 @@ mod tests {
             .expect("download must survive reopen");
 
         assert!(created == loaded);
+    }
+
+    #[tokio::test]
+    async fn expected_stream_kind_survives_reopen_and_restart() {
+        let directory = tempdir().expect("temporary directory must exist");
+        let database_path = directory.path().join("gunda.sqlite3");
+        let download = NewDownload::new(
+            RequestContext::new(
+                Url::parse("https://cdn.example.com/video?id=7").expect("test URL must be valid"),
+                Vec::new(),
+            )
+            .with_expected_kind(ResourceKind::Hls),
+            DownloadDestination::new(
+                PathBuf::from("downloads"),
+                Some("video.mp4".to_owned()),
+                FileConflictPolicy::Rename,
+            ),
+            DownloadOrigin::Desktop,
+        );
+
+        let repository = SqliteDownloadRepository::open(&database_path)
+            .await
+            .expect("repository must open");
+        let created = repository
+            .create(download, OffsetDateTime::UNIX_EPOCH)
+            .await
+            .expect("download must be created");
+        let mut job = failed_job(created);
+        job.restart(job.updated_at() + Duration::seconds(1))
+            .expect("failed job must restart");
+        repository.save(&job).await.expect("job must be saved");
+        repository.close().await;
+
+        let repository = SqliteDownloadRepository::open(&database_path)
+            .await
+            .expect("repository must reopen");
+        let loaded = repository
+            .find_by_id(job.id())
+            .await
+            .expect("download query must succeed")
+            .expect("download must exist");
+
+        assert!(loaded.resource().is_none());
+        assert_eq!(loaded.request().expected_kind(), Some(ResourceKind::Hls));
     }
 
     #[tokio::test]

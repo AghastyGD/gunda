@@ -380,6 +380,8 @@ Refusal reasons, as sent on the wire:
 | `no_capture` | no captured presentation matches the requested page or capture |
 | `no_download` | the browser window asked for a download that does not exist |
 | `capture_unavailable` | the daemon could not accept the page download request |
+| `invalid_destination` | the download folder is missing or cannot be used |
+| `no_playback_session` | a SABR video has no recent player request to continue from |
 | `unsupported_version` | the extension speaks a newer protocol |
 
 ### The candidate model

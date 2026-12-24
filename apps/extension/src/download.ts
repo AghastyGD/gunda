@@ -271,6 +271,25 @@ function browserStartFailureLabel(reason: string | undefined): string {
   }
 }
 
+function pageStartFailureLabel(reason: string | undefined): string {
+  switch (reason) {
+    case 'no_capture':
+      return 'This format is no longer available. Choose it again.';
+    case 'unsupported_media':
+      return "Gunda can't download this video.";
+    case 'invalid_destination':
+      return 'This folder cannot be used. Choose another folder.';
+    case 'no_playback_session':
+      return 'Play the video for a few seconds, then try again.';
+    case 'connection_unavailable':
+    case 'connection_closed':
+    case 'timeout':
+      return 'Gunda is not connected. Open Gunda and try again.';
+    default:
+      return 'Gunda could not start this download.';
+  }
+}
+
 async function requestDownloadStatusView(): Promise<DownloadStatusResponse | null> {
   try {
     return (await chrome.runtime.sendMessage({
@@ -537,7 +556,7 @@ startButton.addEventListener('click', async () => {
     if (response?.kind === 'queued') {
       void handOff(response.id);
     } else {
-      setupFailure.textContent = 'Gunda could not start this download.';
+      setupFailure.textContent = pageStartFailureLabel(response?.reason);
       startButton.disabled = false;
     }
   } catch {
